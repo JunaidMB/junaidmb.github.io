@@ -87,6 +87,7 @@ $$\frac{\partial L_{total}}{\partial z_t} = \frac{\partial L_1}{\partial z_t} + 
 Note: Each independent head executes its forward pass and immediate backward pass _only down to the latent representation layer $z_t$.
 
 The final accumulated vector $[-0.4, -0.4]^T$ is what backpropagates through the shared transformer trunk.
+
 ## Inference Strategy
 
 MTP allows 2 options for inference time token generation:
