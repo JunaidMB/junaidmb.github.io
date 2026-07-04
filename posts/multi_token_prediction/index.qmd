@@ -21,6 +21,7 @@ MTP adapts the learning task to predict $n$ future tokens at once. While written
 The LLM $P_\theta$ employs a shared trunk to produce a latent representation $z_{t:1}$ of the observed context $x_{t:1}$, then fed into $n$ independent heads to predict in parallel each of the $n$ future tokens.
 
 The architecture is decomposed as:
+
 1) **Shared Transformer Trunk**, $f_s$: This is the body of the transformer, it produces a latent hidden representation vector $z_t$.
 
 2) **Independent Output Heads**, $f_{h_i}$: The model constructs $n$ independent prediction heads. Each head $i \in \{1, \ldots, n\}$ consists of a dedicated final transformer layer. They are arranged in parallel. Head 1 operates on $z_t$ to forecast $x_{t+1}$. Head 2 operates on $z_t$ to forecast $x_{t+2}$, without knowing what Head 1 predicted.
@@ -30,6 +31,7 @@ The architecture is decomposed as:
 The conditional probability for the r-th future token is formalised as
 
 $$P_\theta(x_{t+r} \mid x_{1:t}) = \text{softmax}(f_u(f_{h_r}(f_s(x_{1:t})))) \qquad (3)$$
+
 ## Computing loss for MTP
 
 During training, we have the entire sequence. At token position $t$, the model has the exact future tokens $(x_{t+1}, x_{t+2}, \ldots)$. Consequently, cross entropy loss can be computed for each head independently. For a model trained with a lookahead horizon of $n$ tokens, the total multi token prediction loss at a specific sequence position $t$ is the sum of cross entropy losses across all heads
@@ -67,7 +69,6 @@ For illustration, suppose the model trunk produced a shared output $z_t = \begin
 
 Next, compute gradient vector for each head. For illustration, let the gradient for each head be
 
-  
 
 $$\frac{\partial L_1}{\partial z_t} = \begin{bmatrix} -0.5 \\ 0.2 \end{bmatrix}, \quad \frac{\partial L_2}{\partial z_t} = \begin{bmatrix} 0.1 \\ -0.6 \end{bmatrix}$$
 
@@ -95,6 +96,7 @@ MTP allows 2 options for inference time token generation:
 2) **Self-Speculative Decoding**: Involves predicting $n$ tokens at a time. Keep all the heads active, predict multiple tokens at a time. Since the heads are parallel, we don't know what each token guesses - hence a draft & verify routine.
 
 Suppose we have a $n=4$ token prediction horizon. Our input is $x_1, \ldots, x_t$ and the predicted tokens are $\hat{x}_{t+1}, \hat{x}_{t+2}, \hat{x}_{t+3}, \hat{x}_{t+4}$.
+
 ### Step 1: Draft Phase
 
 The model looks at the context $x_1, \ldots, x_t$. In a single forward pass, the shared trunk evaluates, and all 4 heads generate their predictions simultaneously:
@@ -108,6 +110,7 @@ iii) head 3: $\hat{x}_{t+3}$
 iv) head 4: $\hat{x}_{t+4}$
 
 We now have a 4 token draft proposal.
+
 ### Step 2: Verification
 
 All drafted tokens are appended to the prompt sequence $x_1, \dots, x_t, \hat{x}_{t+1}, \hat{x}_{t+2}, \hat{x}_{t+3}, \hat{x}_{t+4}$.
@@ -139,6 +142,7 @@ ii) Accept the bonus correction token. Although we don't accept $\hat{x}_{t+k}$,
 iii) Discard all tokens $\hat{x}_{t+j}$ for $j > k$
 
 If all draft tokens match, we accept all draft tokens plus the one extra token.
+
 ## How does generated sequence end?
 
 If using self speculative decoding, during the verification phase all draft tokens are considered at once. The moment an end of sequence token, $\langle\text{EOS}\rangle$, is detected at any point in the sequence, the process halts and all tokens past $\langle\text{EOS}\rangle$ are discarded.
