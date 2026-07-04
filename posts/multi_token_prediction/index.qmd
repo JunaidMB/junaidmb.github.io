@@ -16,7 +16,7 @@ where $P_\theta$ is the LLM being trained and $x_{t:1} = x_1, \ldots, x_t$.
 MTP adapts the learning task to predict $n$ future tokens at once. This translates to:
 
 $$L_n = -\sum_t \log P_\theta(x_{t+1:t+n} | x_{t:1}) \qquad (2)$$
-MTP adapts the learning task to predict $n$ future tokens at once. While written as a joint probability, the architecture factorises this objective assuming conditional independence across the heads. Because the $n$ heads operate in parallel without knowing each other's outputs, the true joint distribution is approximated as the product of independent probabilities, which translates to the sum of individual losses.
+While written as a joint probability, the architecture factorises this objective assuming conditional independence across the heads. Because the $n$ heads operate in parallel without knowing each other's outputs, the true joint distribution is approximated as the product of independent probabilities, which translates to the sum of individual losses.
 
 The LLM $P_\theta$ employs a shared trunk to produce a latent representation $z_{t:1}$ of the observed context $x_{t:1}$, then fed into $n$ independent heads to predict in parallel each of the $n$ future tokens.
 
