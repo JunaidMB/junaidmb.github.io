@@ -1,0 +1,365 @@
+---
+title: "Large Language Diffusion Models"
+author: "Junaid Butt"
+date: "2026-12-11"
+image: "./images/text_diffusion.jpeg"
+---
+
+LLaDA defines a model distribution $p_\theta(x_0)$ through a forward process and a reverse process. The forward process gradually masks tokens in the target sequence independently in a token sequence $x_0$ until the sequence is fully masked at $t=1$.
+
+For $t \in (0, 1]$, the sequence $x_t$ is partially masked, with each token being masked with probability $t$ (or unmasked with probability $1-t$).
+
+Via pretraining we do the following:
+  $$x_1, x_2, \dots, x_{n-k}, \dots, x_n  $$
+
+  $$ \quad \downarrow{}$$
+
+  $$ x_1, \langle \text{mask} \rangle, \dots, \langle \text{mask} \rangle, \dots, x_n $$
+
+  $$ \quad \text{Mask ratio: } t \sim \mathcal{U}(0, 1] $$
+
+The reverse process recovers the data distribution by iteratively predicting masked tokens as $t$ moves from $1$ to $0$.
+
+The core of **LLaDA** is a mask predictor, a parametric model $p_\theta(.|x_t)$ that takes sequence $x_t$ as input and predicts all masked tokens simultaneously. It is trained via a cross entropy loss computed only on masked tokens.
+
+$$\mathcal{L}(\theta) = - \mathbb{E}_{t, x_0, x_t} \left[ \frac{1}{t} \sum_{i=1}^L \mathbb{I}[x_t^i = M] \log p_\theta(x^i_0 | x_t) \right] \quad (1)$$
+
+where
+
+$x_0$ is a sampled sequence (unmasked) from the training data
+
+$t \sim \mathcal{U}(0, 1]$ is the probability of any given token in $x_0$ being masked
+
+$\mathbb{I}[\cdot]$ is an indicator function that is $1$ if token $x_t^i$, the $i$-th token in a partially/fully masked sequence, is masked and $0$ otherwise.
+
+The $\frac{1}{t}$ weighting is what makes this a proper variational upper bound on $-\log p_\theta(x_0)$ — without it the loss still converges but you lose the maximum-likelihood interpretation (this is why MaskGIT, which omits $\frac{1}{t}$, does not define a likelihood). See the Formulation section below for the underlying forward/reverse process $q_{t|0}$ and $q_{s|t}$.
+
+Once trained, we can simulate a reverse process parameterized by the mask predictor and define the model distribution $p_\theta(x_0)$ as the marginal distribution induced at $t=0$.
+
+# Formulation of Masked Diffusion Models
+
+Masked diffusion models (MDMs) define the model distribution $p_\theta(x_0)$ differently to autoregressive models.
+
+These models have a forward process $\{x_t\}$ indexed by a time $t \in [0, 1]$ which gradually and independently masks all tokens in a sequence $x_0$. At $t=0$ all tokens in the sequence
+
+  $$x_0 = \langle x_1 \, x_2 \dots x_k \dots x_{n-1} \, x_n \rangle$$
+
+are observed with no masks. 
+
+As $t \to 1$ we get intermediate sequences $\{x_t\}_{t>0}$ that have different amounts of token masking. $t$ represents the probability of any given token being masked. Hence for a single value of $t$, we can have multiple realisations of masked sequences:
+
+$t = 0.1 \quad x_t = \langle x_1 \, x_2 \dots \langle \text{mask} \rangle \dots x_{n-1} \, x_n \rangle$
+
+$t = 0.5 \quad x_t = \langle x_1 \, \langle \text{mask} \rangle \, \langle \text{mask} \rangle \dots \langle \text{mask} \rangle \, x_n \rangle$
+
+$t = 1 \quad x_t = \langle \langle \text{mask} \rangle \, \langle \text{mask} \rangle \dots \langle \text{mask} \rangle \dots \langle \text{mask} \rangle \, \langle \text{mask} \rangle \rangle$
+
+The conditional distribution of $x_t$ given $x_0$ is
+  $$q_{t|0}(x_t | x_0) = \prod_{i=1}^{L} q_{t|0}(x_t^i | x_0^i)$$
+  where
+  $$q_{t|0}(x_t^i | x_0^i) = \begin{cases} 1 - t, & x_t^i = x_0^i \\ t, & x_t^i = M \end{cases}$$
+
+There is a corresponding reverse process, from $t=1$ to $t=0$ which generates new data from fully masked sequences. The conditional distribution is factorised as
+  $$q_{s|t}(x_s | x_t) = \prod_{i=1}^{L} q_{s|t}(x_s^i | x_t)$$
+
+where
+
+$$q_{s|t}(x^i_s | x^i_t) = \begin{cases} 1, & x^i_t \neq M, \ x^i_s = x^i_t \\ \frac{s}{t}, & x^i_t = M, \ x^i_s = M \\ \frac{t-s}{t} q_{0|t}(x^i_s | x_t), & x^i_t = M, \ x^i_s \neq M \\ 0, & \text{o.w} \end{cases}$$
+
+Condition (i) : $x^i_t \neq M, \ x^i_s = x^i_t$
+
+- If token $x^i$ is not masked in sequence $x_t$ then the probability of token $x^i$ being unmasked in an earlier sequence $x_s$ is one because we don't permit unmasking after masking in the forward process
+
+Condition (ii) : $x^i_t = M, \ x^i_s = M$
+
+- If token $x^i$ is masked in $x_t$ & masked in $x_s$, the probability of this occurring is $\frac{s}{t}$
+
+Condition (iii) : $x^i_t = M, \ x^i_s \neq M$
+
+- If token $x^i$ is masked in $x_t$ & unmasked in $x_s$, the probability is $\frac{t-s}{t}$ (complement of $\frac{s}{t}$) $\times q_{0|t}(x^i_s | x_t)$
+
+Condition (iv) : all other transitions
+
+- Probability 0. The forward process never unmasks, so once a position is unmasked at $x_t$ it cannot have been something *different* at $x_s$; and a position that was unmasked at $x_t$ cannot become masked at $x_s$ either.
+
+$q_{0|t}(x^i_s | x_t)$ is the data posterior — the probability that the original (unmasked) token at position $i$ was $x^i_s$, given the observed masked sequence $x_t$. This is exactly what the mask predictor $p_\theta(\cdot | x_t)$ is trained to approximate.
+
+
+## Equivalent discrete-time form of Eq. (1)
+
+The same loss can be rewritten in discrete-time, which is sometimes a useful implementation form:
+  $$-\mathbb{E}_{l,\, x_0,\, x_l} \left[ \frac{L}{l} \sum_{i=1}^{L} \mathbb{I}[x_l^i = M] \log p_\theta(x_0^i \mid x_l) \right]$$
+
+where
+
+$l$ is uniformly sampled from $\{1, 2, \dots, L\}$
+
+$x_l$ is obtained by uniformly sampling $l$ positions from $x_0$ without replacement for masking (so $x_l$ has exactly $l$ masked positions in a sequence of length $L$)
+
+The fraction of masked tokens in $x_l$ is deterministically $\frac{l}{L}$, playing the role of $t$ in Eq. (1); the $\frac{L}{l}$ factor plays the role of $\frac{1}{t}$.
+
+
+# Pretraining
+
+For a training sequence $x_0$, randomly sample $t \sim \mathcal{U}(0, 1]$, then mask each token independently with probability $t$ — yielding masked sequence $x_t$.
+
+The mask predictor is a Transformer with **no causal mask** — every position attends to every other, including future positions (same bidirectional attention pattern as BERT, but trained from scratch at LLM scale under the LLaDA objective). It takes $x_t$ as input and emits a distribution over the vocabulary at every position; only predictions at masked positions contribute to the loss.
+
+$$x_0: x_1 \ x_2 \ \dots \ x_{n-k} \ \dots \ x_{n-1} \ x_n$$
+$$t \sim \mathcal{U}(0, 1], \text{ randomly mask} \downarrow$$
+$$x_t: \quad x_1 \quad \langle\text{mask}\rangle \quad \langle\text{mask}\rangle \quad \dots \quad x_{n-1} \ x_n$$
+
+$$\downarrow \text{ Passed to a Mask predictor model}$$
+$$\boxed{\text{Mask predictor}}$$
+$$\downarrow \qquad \downarrow$$
+$$\hat{x}_2 \quad \dots \quad \hat{x}_{n-k}$$
+
+
+## Algorithm 1: Pretraining
+
+This is the training loop — sample a clean sequence, sample a mask ratio, mask independently, then compute the $1/t$-weighted cross-entropy on masked positions only.
+
+$$
+\begin{array}{l}
+\textbf{Algorithm 1: Pretraining} \\[2pt]
+\hline
+\textbf{Require: } \text{mask predictor } p_\theta(\cdot\mid\cdot),\ \text{data distribution } q_{\text{data}}(\cdot) \\
+\hline
+1:\ \ \textbf{repeat} \\
+2:\ \ \quad x_0 \sim q_{\text{data}}(x_0) \\
+3:\ \ \quad t \sim \mathcal{U}(0,\, 1] \\
+4:\ \ \quad x_t \sim q_{t\mid 0}(x_t \mid x_0) \\
+5:\ \ \quad \mathcal{L}(\theta) \,\leftarrow\, -\dfrac{1}{t}\displaystyle\sum_{i=1}^{L} \mathbb{I}[x_t^i = M]\,\log p_\theta\!\left(x_0^i \mid x_t\right) \\
+6:\ \ \quad \mathcal{L}(\theta).\text{backward}() \\
+7:\ \ \quad \text{Update } \theta \\
+8:\ \ \textbf{until converged} \\
+\hline
+\end{array}
+$$
+
+### Worked example
+
+Take a toy sentence of length $L = 6$:
+
+$$x_0: \quad \texttt{The} \ \ \texttt{cat} \ \ \texttt{sat} \ \ \texttt{on} \ \ \texttt{the} \ \ \texttt{mat}$$
+
+Sample $t = 0.5$ (so each position is independently masked with probability $0.5$). Suppose the draw masks positions $2, 3, 6$:
+
+$$x_t: \quad \texttt{The} \ \ \langle M \rangle \ \ \langle M \rangle \ \ \texttt{on} \ \ \texttt{the} \ \ \langle M \rangle$$
+
+$$\downarrow \ \ \text{pass } x_t \text{ to } p_\theta$$
+
+The predictor outputs a vocabulary distribution at every position, but only $i \in \{2, 3, 6\}$ satisfy $\mathbb{I}[x_t^i = M] = 1$ and contribute:
+
+$$\mathcal{L}(\theta) \;=\; -\frac{1}{0.5}\Big[\log p_\theta(\texttt{cat}\mid x_t) \,+\, \log p_\theta(\texttt{sat}\mid x_t) \,+\, \log p_\theta(\texttt{mat}\mid x_t)\Big]$$
+
+$$=\; -\,2 \cdot \big[\log p_\theta(\texttt{cat}\mid x_t) \,+\, \log p_\theta(\texttt{sat}\mid x_t) \,+\, \log p_\theta(\texttt{mat}\mid x_t)\big]$$
+
+The $\frac{1}{t} = 2$ factor compensates: at $t = 0.5$ we only get signal from half the positions, so each contribution is up-weighted by $\frac{1}{t}$ to keep the expected per-token loss unbiased. At $t = 0.1$ the factor would be $10$ (few masks, strong up-weighting); at $t = 0.9$ it is $\approx 1.11$ (many masks, mild up-weighting).
+
+
+# Supervised Fine-Tuning (SFT)
+
+To train LLaDA to follow instructions via SFT, we set up paired data $(p_0, r_0)$ where $p_0$ is the prompt and $r_0$ is the response. Concatenated, the full sequence is of length $k + m$:
+
+$$\underbrace{x_1, x_2, \dots, x_k}_{p_0 \ (\text{prompt, length } k)} \ \mid \ \underbrace{x_{k+1}, x_{k+2}, \dots, x_{k+m}}_{r_0 \ (\text{response, length } m)}$$
+
+This requires modelling the conditional distribution $p_{\theta}(r_0 \mid p_0)$. To train, leave the prompt $p_0$ unchanged and mask tokens in the response $r_0$ independently with probability $t$ (same as pretraining, but restricted to the response).
+
+Then, both the prompt and masked response $r_t$ are fed to a pretrained mask predictor to compute SFT loss:
+
+$$\mathcal{L}_{\text{SFT}}(\theta) = -\mathbb{E}_{t, p_0, r_0, r_t} \left[ \frac{1}{t} \sum_{i=1}^{L'} \mathbb{I}[r_t^i = M] \log p_\theta(r_0^i \mid p_0, r_t) \right] \quad (2)$$
+
+where
+
+$L'$ is the **response length** (only response tokens are masked, and only response tokens contribute to the loss).
+
+The sequences in the SFT dataset are of different lengths, so for smaller sequences, $\langle EOS \rangle$ tokens are appended to the response to ensure equal lengths across all data in a batch.
+$\langle EOS \rangle$ is a normal token during training and is removed during sampling.
+
+$$x_0: \quad \overbrace{x_1 \, x_2 \dots x_k}^{p_0} \mid \overbrace{x_{k+1} \dots x_{n-1} \, x_n}^{r_0}$$
+
+$$\downarrow$$
+
+$$ x_0: \quad \overbrace{x_1 \, x_2 \dots x_k}^{p_0} \mid \overbrace{x_{k+1} \dots \langle \text{mask} \rangle \, x_n}^{r_0}$$
+
+$$\downarrow$$
+
+$$\boxed{\text{Mask predictor}}$$
+
+$$\downarrow$$
+
+$$ \hat{x}_{n-1}$$
+
+**Note:** We randomly mask each token in $r_0$ with probability $t \sim \mathcal{U}(0, 1]$ for each token.
+# Inference
+
+We start with a trained model $p_{\theta}(r_0 \mid p_0)$. Given a prompt $p_0$, sample from $p_{\theta}(r_0 \mid p_0)$, starting from a fully masked response. The number of sampling steps $N$ and the response length $L$ are both hyperparameters — in particular, the number of mask tokens to seed the response with must be fixed **ahead of time** (you are generating a response of exactly that length).
+
+At an intermediate step from time $t \in (0, 1]$ to $s \in [0, t)$, feed $p_0$ and $r_t$ into the mask predictor and predict all masked tokens simultaneously.
+
+Next, **remask** $\frac{s}{t}$ of the predicted tokens (in expectation) to obtain $r_s$ (response sequence remasked).
+
+Remasking is not done randomly. The $\frac{s}{t}$ fraction of predicted tokens selected for remasking are those with the **lowest confidence** under the mask predictor — called *low-confidence remasking*.
+
+$$t = 1: \quad \overbrace{x_1 \, x_2 \dots x_k}^{p_0} \mid \overbrace{\langle \text{mask} \rangle \dots \langle \text{mask} \rangle \, \langle \text{mask} \rangle}^{r_t}$$
+
+$$\text{Predict all masked tokens via masked predictor}$$
+$$\downarrow$$
+
+$$ \quad \overbrace{x_1 \, x_2 \dots x_k}^{p_0} \mid \overbrace{\hat{x}_{k+1}^{(1)} \quad \hat{x}_{k+2}^{(1)} \quad \dots \quad \hat{x}_{n-1}^{(1)} \quad \hat{x}_{n}^{(1)}}^{r_t}$$
+
+$$\text{Remask subset of predicted tokens}$$
+$$\downarrow$$
+
+$$ \quad \overbrace{x_1 \, x_2 \dots x_k}^{p_0} \mid \overbrace{\hat{x}_{k+1}^{(1)} \quad \langle \text{mask} \rangle \quad \dots \quad \langle \text{mask} \rangle \quad \hat{x}_{n}^{(1)}}^{r_t}$$
+
+$$\text{Repeat process for a number of steps}$$
+$$\downarrow$$
+$$\cdots\ \text{After } N \text{ steps}$$
+
+$$ \quad \overbrace{x_1 \, x_2 \dots x_k}^{p_0} \mid \overbrace{\hat{x}_{k+1}^{(j)} \quad \hat{x}_{k+2}^{(j)} \quad \dots \quad \hat{x}_{n-1}^{(j)} \quad \hat{x}_{n}^{(j)}}^{r_t}$$
+
+where $j \in [1, N]$ indexes the sampling step, and per Algorithm 4 the mask predictor is applied **greedily** at each step ($r_0 = \arg\max_{r_0} p_\theta(r_0 \mid p_0, r_t)$) before low-confidence remasking is applied.
+
+
+## Algorithm 4: Conditional Sampling
+
+Full reverse procedure for conditional generation. The reverse process is discretized into $N$ steps from $t = 1$ down to $t = 0$. At every step the mask predictor runs on the whole sequence, we greedily take the argmax at each masked position, and then Algorithm 5 remasks the lowest-confidence positions so the expected mask fraction drops to $s$.
+
+$$
+\begin{array}{l}
+\textbf{Algorithm 4: Conditional Sampling} \\[2pt]
+\hline
+\textbf{Require: } \text{mask predictor } p_\theta,\ \text{prompt } p_0,\ \text{answer length } L,\ \text{sampling steps } N \\
+\hline
+1:\ \ r_1 \,\leftarrow\, \text{fully masked sequence of length } L \\
+2:\ \ \textbf{for } t = 1,\ 1-\tfrac{1}{N},\ 1-\tfrac{2}{N},\ \dots,\ \tfrac{1}{N}\ \textbf{ do} \\
+3:\ \ \quad s \,\leftarrow\, t - \tfrac{1}{N} \\
+4:\ \ \quad r_0 \,\leftarrow\, \arg\max_{r_0}\, p_\theta(r_0 \mid p_0, r_t) \qquad \text{\small(greedy prediction at every position)} \\
+5:\ \ \quad \textbf{for } i = 1 \text{ to } L:\ \ \textbf{if } r_t^i \neq M \textbf{ then } r_0^i \leftarrow r_t^i \qquad \text{\small(keep already-unmasked tokens)} \\
+6:\ \ \quad r_s \,\leftarrow\, \text{LowConfidenceRemask}(r_0,\, p_\theta,\, p_0,\, r_t,\, L,\, s) \qquad \text{\small(Algorithm 5)} \\
+7:\ \ \quad r_t \,\leftarrow\, r_s \\
+8:\ \ \textbf{end for} \\
+9:\ \ \textbf{return } r_0 \\
+\hline
+\end{array}
+$$
+
+### Worked example
+
+Prompt $p_0 = \texttt{Hi}$ (length $k = 1$). Response length $L = 4$, sampling steps $N = 2$. Initialize fully masked:
+
+$$t = 1:\quad \overbrace{\texttt{Hi}}^{p_0}\ \mid\ \overbrace{\langle M \rangle \ \ \langle M \rangle \ \ \langle M \rangle \ \ \langle M \rangle}^{r_1}$$
+
+**Step 1** ($t = 1 \to s = 0.5$). Mask predictor runs greedily over the 4 masked positions. Suppose the argmax predictions and their top probabilities are:
+
+$$\begin{array}{c|cccc}
+\text{position (within response)} & 1 & 2 & 3 & 4 \\ \hline
+\text{predicted token} & \texttt{there} & \texttt{friend} & \texttt{,} & \texttt{how} \\
+\text{confidence } c_i & 0.92 & 0.41 & 0.88 & 0.55
+\end{array}$$
+
+Algorithm 5 then computes $n_{\text{un}} = \lfloor 4 \cdot (1 - 0.5) \rfloor = 2$ and keeps the top-$2$ confidences — positions $1$ ($0.92$) and $3$ ($0.88$) — unmasked. Positions $2$ and $4$ are remasked:
+
+$$r_{0.5}:\quad \overbrace{\texttt{Hi}}^{p_0}\ \mid\ \texttt{there}\ \ \langle M \rangle\ \ \texttt{,}\ \ \langle M \rangle$$
+
+**Step 2** ($t = 0.5 \to s = 0$). Mask predictor runs again over the 2 remaining masks. Suppose:
+
+$$\begin{array}{c|cc}
+\text{position} & 2 & 4 \\ \hline
+\text{predicted token} & \texttt{my} & \texttt{are} \\
+\text{confidence} & 0.70 & 0.63
+\end{array}$$
+
+$n_{\text{un}} = \lfloor 4 \cdot 1 \rfloor = 4$: all four positions stay unmasked. $s = 0$ is the final step, so no further iteration:
+
+$$r_0:\quad \overbrace{\texttt{Hi}}^{p_0}\ \mid\ \texttt{there}\ \ \texttt{my}\ \ \texttt{,}\ \ \texttt{are}$$
+
+The output isn't coherent at $N = 2$ — real runs use $N$ in the tens to hundreds and much larger $L$. The worked example is just to show the control flow: *predict all → remask lowest-confidence to hit the target mask fraction for step $s$ → repeat*.
+
+
+## Algorithm 5: Low-confidence Remasking
+
+Called by Algorithm 4 at every step. Given the just-produced predictions and their probabilities, keep the $\lfloor L(1-s) \rfloor$ most-confident positions unmasked and remask the rest.
+
+$$
+\begin{array}{l}
+\textbf{Algorithm 5: Low-confidence Remasking} \\[2pt]
+\hline
+\textbf{Require: } r_0 \text{ (predictions)},\ p_\theta,\ \text{prompt } p_0,\ r_t,\ \text{length } L,\ \text{next step } s \\
+\hline
+1:\ \ \textbf{for } i = 1 \text{ to } L \textbf{ do} \\
+2:\ \ \quad \textbf{if } r_t^i = M \textbf{ then} \\
+3:\ \ \quad\quad c_i \,\leftarrow\, p_\theta\!\left(r_0^i \mid p_0, r_t\right) \qquad \text{\small(confidence = top probability)} \\
+4:\ \ \quad \textbf{else} \\
+5:\ \ \quad\quad c_i \,\leftarrow\, +\infty \qquad \text{\small(protect already-unmasked from remasking)} \\
+6:\ \ \quad \textbf{end if} \\
+7:\ \ \textbf{end for} \\
+8:\ \ n_{\text{un}} \,\leftarrow\, \lfloor L\,(1 - s) \rfloor \qquad \text{\small(target \# of unmasked at step } s \text{)} \\
+9:\ \ \textbf{for } i = 1 \text{ to } L \textbf{ do} \\
+10:\ \quad \textbf{if } c_i \notin \text{Top-}n_{\text{un}}(c) \textbf{ then } r_0^i \leftarrow M \qquad \text{\small(remask lowest-confidence)} \\
+11:\ \textbf{end for} \\
+12:\ \textbf{return } r_0 \ \ \text{(interpreted as } r_s\text{)} \\
+\hline
+\end{array}
+$$
+
+### Worked example
+
+Called from Algorithm 4 with $L = 4$, current step $s = 0.25$. Suppose $r_t$ enters the call as $\langle\, M,\ \texttt{the},\ M,\ M\,\rangle$ (position $2$ was already committed from an earlier step), and the mask predictor has just produced greedy predictions:
+
+$$\begin{array}{c|cccc}
+i & 1 & 2 & 3 & 4 \\ \hline
+r_t^i & M & \texttt{the} & M & M \\
+\text{prediction} & \texttt{see} & - & \texttt{quick} & \texttt{brown} \\
+c_i & 0.78 & +\infty & 0.34 & 0.61
+\end{array}$$
+
+Compute $n_{\text{un}} = \lfloor 4 \cdot (1 - 0.25) \rfloor = 3$. The $3$ highest confidences are positions $2$ ($+\infty$), $1$ ($0.78$), and $4$ ($0.61$) — all kept unmasked. Position $3$ (confidence $0.34$) is the lowest and gets remasked:
+
+$$r_s:\quad \texttt{see}\ \ \texttt{the}\ \ \langle M \rangle\ \ \texttt{brown}$$
+
+Algorithm 4 will now call the mask predictor again with this $r_s$, and the newly-committed tokens (`see`, `brown`) give better context for predicting position $3$ on the next step.
+
+
+# Block Diffusion Sampling
+
+So far the reverse process operates on the whole response at once: all $L$ positions start masked, Algorithm 4 fills them in jointly over $N$ steps. The paper also supports a **block-wise** variant — same model, same training — where the response is split into contiguous blocks and the diffusion is run block-by-block, left to right.
+
+Setup:
+
+$$\underbrace{x_1 \dots x_k}_{p_0 \ (\text{prompt})} \mid \underbrace{\overbrace{x_{k+1} \dots x_{k+b}}^{\text{block 1}} \ \ \overbrace{x_{k+b+1} \dots x_{k+2b}}^{\text{block 2}} \ \ \dots \ \ \overbrace{\dots x_{k+m}}^{\text{block } B}}_{r_0 \ (\text{response, } B \text{ blocks of size } b)}$$
+
+Algorithm (sketch):
+
+$$t = 1: \quad \overbrace{x_1 \dots x_k}^{p_0} \mid \overbrace{\langle \text{mask} \rangle \dots \langle \text{mask} \rangle}^{\text{block 1}} \mid \overbrace{\langle \text{mask} \rangle \dots \langle \text{mask} \rangle}^{\text{block 2}} \mid \dots$$
+
+$$\downarrow \ \text{Run Algorithm 4 (N/B steps) on block 1 only — the prompt and still-masked later blocks are visible context}$$
+
+$$\overbrace{x_1 \dots x_k}^{p_0} \mid \overbrace{\hat{x}_{k+1} \dots \hat{x}_{k+b}}^{\text{block 1 (filled)}} \mid \overbrace{\langle \text{mask} \rangle \dots \langle \text{mask} \rangle}^{\text{block 2}} \mid \dots$$
+
+$$\downarrow \ \text{Treat (prompt + filled block 1) as the new conditioning context; run Algorithm 4 on block 2}$$
+
+$$\overbrace{x_1 \dots x_k}^{p_0} \mid \overbrace{\hat{x}_{k+1} \dots \hat{x}_{k+b}}^{\text{block 1}} \mid \overbrace{\hat{x}_{k+b+1} \dots \hat{x}_{k+2b}}^{\text{block 2 (filled)}} \mid \dots$$
+
+$$\downarrow \ \text{Continue block-by-block until block } B$$
+
+$$\overbrace{x_1 \dots x_k}^{p_0} \mid \overbrace{\hat{x}_{k+1} \dots \hat{x}_{k+b}}^{\text{block 1}} \mid \dots \mid \overbrace{\hat{x}_{\dots} \dots \hat{x}_{k+m}}^{\text{block } B \text{ (filled)}}$$
+
+Two things to note:
+
+1. **Inside each block**, we still use the standard LLaDA reverse process — mask predictor $\to$ greedy predict $\to$ low-confidence remask. Nothing new. The block is just a shorter sequence and the earlier (prompt + filled-blocks) material is unchanged conditioning context.
+
+2. **Across blocks**, we are now **autoregressive at the block level**: block $b$ cannot look at the final content of block $b' > b$ during its own sampling (they are still all masks). The claim of pure diffusion — that every token sees every other token — is weakened. The payoff is throughput: once you fix a block you never revisit it, so the cost scales linearly in block count rather than quadratically in the full response length for certain KV-cache layouts.
+
+The block size $b$ and the per-block step count are hyperparameters. In the paper, block diffusion is one of the inference modes that emerges "for free" from the same trained model — no additional training is needed. Pure (whole-response) diffusion is used for the headline benchmarks; block diffusion is covered in Appendix B.4.
+
+---
+
+**Going further.** The official code is at [ML-GSAI/LLaDA](https://github.com/ML-GSAI/LLaDA), and the model weights are on Hugging Face: [LLaDA-8B-Base](https://huggingface.co/GSAI-ML/LLaDA-8B-Base) and [LLaDA-8B-Instruct](https://huggingface.co/GSAI-ML/LLaDA-8B-Instruct). You can run inference locally with a few hundred lines of Python — the sampling loop is Algorithm 4 above.
+
+
+# References
+
+Nie, S., Zhu, F., You, Z., Zhang, X., Ou, J., Hu, J., Zhou, J., Lin, Y., Wen, J.-R., & Li, C. (2025). *Large Language Diffusion Models*. arXiv preprint [arXiv:2502.09992](https://arxiv.org/abs/2502.09992).
