@@ -1,0 +1,321 @@
+---
+title: "Scattered Thoughts about LLM Inference"
+author: "Junaid Butt"
+date: "2026-12-16"
+image: "./images/weight_express.jpeg"
+---
+
+**Acknowledgement: These Notes are almost verbatim from Ahmad Osman's LLM Inference Textbook. I've rewritten some parts in my own words and added an example I've been using. This post is a tribute to his work which can be found [here](https://x.com/TheAhmadOsman/article/2057590224729911346)**
+
+### Memory Bandwidth
+
+Memory capacity allows us to understand if model parameters can fit on a machine. Memory bandwidth shows how much data measured in bytes per second can be moved from device RAM to compute units.
+
+A model parameter sitting in memory doesn't perform computation to contribute to an output, the weight must be read by the compute unit. At every forward pass, the devices must move the requisite model layers from RAM to the GPU.
+
+**Bandwidth**
+
+RAM $\longrightarrow$ GPU (N GB/s)
+
+Bandwidth is measured by GB/s (Gigabyte per second) and represents the time taken to move some number of GB to GPU in $1$ second. 
+
+Let a model take up $14$ GB of memory. Let there be $2$ devices A and B with bandwidth of $100$ GB/s and $1000$ GB/s respectively. 
+
+With device A, it takes $\frac{14}{100} = 0.14$ seconds to move the model to the GPU (for computation). In $1$ second, we can move the model back and forth $7.1$ times.
+
+For device B, it takes $\frac{14}{1000} = 0.014$ seconds to move the model back and forth to the GPU. In $1$ second, we can move the model back & forth $71.4$ times.
+
+Since forward passes map to a token generated, device A allows ~$7$ tokens to be generated a second. Device B allows ~$71$ tokens to be generated a second.
+
+If we are memory bound and we can't generate enough tokens in a given time interval, then we have 2 options:
+
+  1. Make the model smaller (E.g. via quantisation) which makes the number of GB to traverse smaller,
+  2. Improve hardware to something with increased bandwidth.
+
+### Example 1: Bandwidth impact on Moshi full duplex model
+
+A full Duplex model is an audio to audio model used commonly to simulate live conversations with AI. 
+
+Let model size be $15.4\text{GB}$ and let memory bandwidth be $139\text{GB/s}$. (In one second, $139\text{GB}$ can be traversed between RAM & GPU).
+
+Real time conversation requires $12.5$ steps per second. This is because a microphone generates a frame at $80\text{ms}$. There are $1000\text{ms}$ in $1$ second. $1000/80 = 12.5$.
+
+This means the full $15.4\text{GB}$ must traverse the RAM to GPU pipe $12.5$ times a second. To do this our bandwidth must be
+
+Required Bandwidth: $15.4 \times 12.5 \approx 192 \text{ GB/s}$
+
+Since we can only move $139\text{GB/s}$, we can only satisfy the following requirement
+
+Achieved ratio $= \frac{139}{192} \approx 0.72$
+
+So we can only satisfy $72\%$ of the required rate.
+
+The conversation demands $12.5$ traversals a second. But with current hardware, we can only manage
+
+$0.72 \times 12.5 = 9$ traversals a second
+
+$$Ratio = \frac{\text{memory bandwidth}}{\text{model size} \times \text{model steps per second}}$$
+
+The ratio should be greater than or equal to 1
+
+To improve the ratio we can do the following:
+  1. Increase memory bandwidth
+  2. Reduce model size
+
+# Why Moshi lag grows
+
+The machine microphone produces a frame every $80\text{ms}$
+
+The Moshi model requires $111\text{ms}$ to process each frame. Nothing is dropped, frames wait in a queue until the model processes them
+
+Frame 1 arrives at $t=0\text{ ms}$
+
+Frame 2 at $t=80\text{ ms}$
+
+Frame 3 at $t=160\text{ ms}$
+
+
+In $1\text{ second}/1000\text{ ms}$, we obtain $12.5\text{ frames}$. At $t=0$, the model takes frame 1 and needs $111\text{ms}$ to process it.
+
+Frame 2 arrives at $t=80$, but the model is still processing frame 1, so frame 2 is queued for $31\text{ms}$.
+
+At $t=111$, the model is free and begins on frame 2
+
+| Frame | Arrives (in ms) | Model starts (ms) | Queue wait (ms) |
+|---|---|---|---|
+| 1 | 0 | 0 | 0 ms |
+| 2 | 80 | 111 | 31 |
+| 3 | 160 | 222 | 62 |
+| 4 | 240 | 333 | 93 |
+| 5 | 360 | 444 | 124 |
+
+# Local LLM
+
+## GPU Memory
+
+A good way to think about GPU memory capacity is
+
+$$VRAM \approx Parameters \times \frac{\text{effective bits per weight}}{8}$$
+
+where
+VRAM is in GB
+Parameters is in billions. E.g. 17 is 17 billion parameters.
+
+Consider the following:
+
+1.  1 billion parameter model with FP16/BF16.
+
+$$VRAM (GB) \approx 1 \times \frac{16}{8}$$
+
+$$VRAM \approx 2 \text{ GB per billion}$$
+
+2.  1 billion parameter model with FP8/INT8 - 8 bits
+
+   $$VRAM \approx 1 \text{ GB per billion Params}$$
+
+3.  1 billion parameter model with 4-bit quants - 4 bits
+
+$$VRAM \approx 1 \times \frac{4}{8} = 0.5 \text{ GB per billion params}$$
+
+In short:
+1. FP16 = 2 times model size
+2. FP8 = 1 times model size
+3. 4 bit = 0.5 times model size
+
+## Factors affecting VRAM beyond model size
+
+1.  KV cache size growth
+2.  Activations
+3.  Batching & concurrency
+4.  Framework Overhead (Transformers, vLLM, etc)
+
+A rule of thumb proposed is to add 10-30% of model size in VRAM to run the model safely. Compute cost $\neq$ memory cost
+
+## Memory Bandwidth
+
+Capacity decides whether the model fits into memory. Bandwidth decides if hardware can deliver acceptable inference performance. Local AI hardware = Capacity $\times$ Bandwidth $\times$ Software stack GB/s is GB per second and measures data throughput (how much data a system can move from one place (RAM/VRAM) to another (processor) in one second). 
+
+If we have a 20GB model loaded in memory, a GPU must pull the entire 20GB across a memory bus to compute every token generated.
+
+At 200 GB/s, reading the 20GB model takes 0.1 seconds. At 2000 GB/s, reading the 20GB model takes 0.01 seconds
+
+Key questions to ask:
+
+  1) What must fit
+  2) What bandwidth tier is required
+  3) What software stack can deliver
+
+Considerations when serving models:
+
+  1) memory bandwidth during decode
+  2) KV cache growth
+  3) Re-quantisation
+  4) Batching + Concurrency
+  5) Scheduler quality
+  6) Framework Overhead
+
+When scaling to multiple GPUs, additional considerations are
+
+  1) Interconnect (between GPU and movements between memory types)
+  2) Topology
+  3) Sync Overhead
+  4) Software maturity
+
+## Inference Engines
+
+Before selecting an Inference engine – first select a hardware strategy, workload shape and a serving model.
+
+The best Engine matches:
+
+  - memory hierarchy
+  - Interconnect
+  - Quantisation format
+  - latency & throughput targets
+  - Model architecture
+  - Operational maturity
+
+A quick lookup of best inference engines is:
+
+1) Laptop -> llama.cpp
+2) Mac first -> MLX
+3) Single RTX local inference -> ExLlamaV2
+4) 2-4 Nvidia / CUDA GPU -> ExLlamaV3
+5) General production serving -> VLLM
+6) Long context / MoE / routing -> SGLang
+7) NVIDIA max $\rightarrow$ Tensor RT-LLM
+8) Cluster orchestration $\rightarrow$ NVIDIA Dynamo
+
+### Role of an inference engine
+
+An inference engine:
+
+1.  Loads weights
+2.  Tokenizes input
+3.  Performs a forward pass
+4.  Samples tokens
+5.  Maintains the KV cache
+6.  Streams resulting tokens
+7.  Batching
+8.  Scheduling
+9.  Prefix caching
+10. Model Quantisation
+11. Parallel execution
+12. API serving & metrics
+13. Distributed execution
+
+The inference workload has 2 phases:
+
+1. Prefill: Reads the Prompt and builds the initial KV cache, this is compute intensive
+2. Decode: Generates a single token at a time by repeatedly reading Model weights & KV cache. It is memory bandwidth bound.
+
+For the following cases, we can see how prefill and decode are affected
+
+1.  Short prompt but long answer: Decoding dominates here so memory bandwidth & batching matters
+2.  Long prompt but short answer: Prefill dominates so attention kernels & chunked Prefill matter
+3.  Multiple users: Scheduler quality matters. We need continuous batching, cache paging
+4.  Long context: KV cache dominates so we need paged attention, KV quantisation and offloading
+5.  Mixture of Experts: Expert routing is important and we require expert parallelism, interconnect etc
+
+Inference Performance is memory movement plus scheduling
+
+**Bottlenecks for inference**
+
+1. Memory bandwidth: VRAM determines fit and bandwidth determines device speed. Fit is not speed and capacity is not bandwidth, look for the bandwidth figure too
+2. KV cache growth: Grows with batch size & context length. Paged Attention: Partitions the KV cache into blocks, supporting larger batches.
+3. Interconnect: If a model crosses GPU boundaries (in a multi GPU setup), there is a communication cost. Good Pipeline parallelism needs all to all traffic for MoE
+4. Scheduler Quality: A good Scheduler decides which requests enter the batch, how prefill and decode share the accelerator, whether long prompts block short decodes, etc.
+5. Runtime overhead: Extras like CUDA graphs, kernel fusion, sampling overhead, tokenizer overhead, HTTP overhead, LoRA switching & structured decoding are all factors.
+
+**Broad inference engine families**
+
+1. Portable local runtimes:
+   Examples include llama.cpp. Useful when portability, offline operations, GGUF, matter more than fleet scale serving. Not to be used in a Multi-GPU settings
+
+2. Apple/unified memory runtimes:
+   Examples include MLX & MLX-LM.
+
+3. Consumer CUDA quant engines:
+   Examples include E llama V2.
+
+4. Production Serving engines:
+   Notable examples are vLLM, SGLang. They care about Concurrent users, KV cache, batching, Parallelism, Observability & cost per token. SGLang is a step up from vLLM, it is for teams who want to run inference under hostile traffic without compromising latency, memory & cost.
+
+**Benchmarking**
+
+Key metrics to track:
+
+1) Time to First Token
+2) Time Per Output Token
+3) End to end Latency
+4) P50/P95/P99
+5) Tokens per second
+6) Requests per second
+7) GPU memory usage
+8) KV cache hit rate
+9) Prefill throughput
+10) Decode throughput
+11) Cost per million tokens
+
+There are different model types and they're best for different roles:
+
+  1) Base model: Good for pre-training, fine-tuning & custom pipelines
+  2) Instruct model: Good for direct instruction following
+  3) Chat model: Good for multi-turn dialogue with role formatting
+  4) Reasoning model: Good when thinking is required
+  5) Tool tuned model: Good when structured calls, JSON or tool use
+
+Local LLM success is a function of:
+
+  - Model fit
+  - Correct prompt format
+  - Good runtime
+  - Realistic eval
+
+There are multiple memory consumers:
+
+  1) Runtime overhead
+  2) KV cache growth
+  3) Batch/concurrency memory: Each concurrent request needs its own cache
+  4) Vision Encoder memory: Images become tokens
+  5) Speculative decoding memory: Draft models, draft heads
+  6) Adapter memory: LoRA adapters
+
+To choose a model that fits, a rule of thumb is to ensure
+
+$$ \text{weights} + \text{KV cache} + \text{runtime overhead} \leq 80/90\%\text{ of available memory} $$
+
+# Common Failure Modes with local models
+
+| Mode                                                | Fix                                                                                                       |
+| :-------------------------------------------------- | :-------------------------------------------------------------------------------------------------------- |
+| Out of memory:                                      | Use a smaller model,                                                                                      |
+| - Weights, KV cache,                                | reduce context, choose a better                                                                           |
+| - Runtime overhead or batch size don't fit          | quantization or leave more headroom                                                                       |
+| Gibberish output                                    | Chat template, tokenizer, reasoning mode switch, Special tokens or tool schema is wrong                   |
+| Slow first token                                    | Prefill is expensive... shorten prompt use Prefix caching, reduce context                               |
+| Slow decoding                                       | Check memory bandwidth, quantization speculative decoding Support                                       |
+| Bad JSON or tool calls                              | Use lower temperature, constrained decoding, stricter schemas, and look at a model tuned for tool Use    |
+
+# Tips for local agents
+
+For coding agents that are local, use a code capable instruct model. Keep decoding deterministic or low temperature. Keep a small eval set of real bugs & tasks So we can tell when a new model is actually better
+
+# Safety Principles:
+
+1.  Scope agent: Only give access to files it actually needs
+2. Constrain execution: Use sandboxes, containers, confirmations for destructive actions
+3. Treat inputs as hostile: They may contain Prompt Injections
+4. Keep an audit trail: Log tool calls, model versions, Prompts, & don't put secrets into logs
+
+## Standards for LLM Evaluations - How to test LLM performance
+
+1. Data split discipline: Partition training, validation and test data before preprocessing or optimisation
+2. Data contamination control: Use filtering that is data aware - exact, fuzzy, semantic, multilingual, code-aware, synthetic
+3. Freshness: Use private, live, or post training. Cutoff tests for frontier claims
+4. Breadth: Cover multiple capabilities, domains, languages. & user scenarios
+5. Depth: Cover multiple capabilities, domains, languages and user scenarios
+6. Robustness: Test prompt sensitivity, distribution shift, adversarial variants & repeat run variance
+7. Human grounding: Use human Preference studies if appropriate
+8. Safety & Reliability: Evaluate hallucinations, jailbreak resistance, bias, toxicity, privacy, security & misuse
+9. System transparency: Version everything from Models Prompts tools etc
+10. Have a lifecycle for benchmarks: Don't rely indefinitely on Saturated Public datasets
