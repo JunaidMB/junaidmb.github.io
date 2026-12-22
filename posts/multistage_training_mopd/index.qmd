@@ -1,0 +1,146 @@
+---
+title: "Scattered thoughts 21/12: Multistage Modelling and MOPD"
+author: "Junaid Butt"
+date: "2026-12-21"
+image: "./images/qwen3_posttraining_pipeline.png"
+---
+
+A reference sheet for how modern LLMs are trained in 2026.
+
+## Pre Training
+
+Pretraining is the most compute-intensive phase of building a frontier model. Dividing it into a multi-stage curriculum is necessary to balance the mathematical constraints of the Transformer architecture with the sheer cost of compute.
+
+Initially we give the model large volumes of text data (upwards of 30 Trillion tokens for Qwen3), of varying types, and have it learn language structure via next token prediction. The loss function used here would be cross entropy because the next token represents a classification task over the vocabulary of tokens available. 
+$$ \mathcal{L}_{CE} = -\frac{1}{T} \sum_{t=1}^{T} \log p_{\theta}(x_t | x_{<t})$$
+Since we have all of the text anyway, we can use teacher forcing and parallelise the process of learning. E.g. Take the sequence "[sos] The capital of France is Paris. [eos]".
+
+A single forward pass produces the next-token distribution at every position simultaneously, so each (context -> target) pair contributes a loss term from the same pass (input token -> target token):
+"[sos]" -> "The"
+"[sos] The" -> "capital"
+...
+"[sos] The capital of France is" -> "Paris"
+
+We take the cross entropy loss for each sequence and token and average it to get the loss that will be used to update  model parameters. Since we have the above tokens, already we don't have to wait for them to be decoded like in inference. 
+
+Multiple stages allow for a **length curriculum**. The model spends the vast majority of its pretraining budget (>95% of tokens in recipes like Qwen3 and Llama 3.1) learning facts, syntax, and world knowledge using a short, cheap context window (e.g., 4,096 tokens). Only in the final stages do engineers scale the context window up to 32k or 128k tokens, adjusting the positional embeddings (like RoPE) to handle long-range dependencies efficiently.
+
+If you mix all data types—low-quality web scrapes, dense textbook mathematics, raw source code, and academic papers—into a single massive data bucket, the training signals conflict. A **data mixture curriculum** structures the learning process. The model first builds a broad, stable "cognitive foundation" using general multilingual web text. In this data mixture, repeated tokens and data has been found empirically important. So we may include duplicates in the corpus and space it out.
+
+Once this foundation is secure, the data mixture is intentionally shifted in a later stage (often called "mid-training") to heavily favour code, logic, and STEM data. Because the model already understands basic language, it can rapidly assimilate these complex structural rules without breaking its underlying fluency.
+
+## Mid Training
+
+Aims at injecting knowledge on tasks which are more aligned with a use case. It strengthens capabilities on targeted higher-quality data aligned with tasks. For instance, if we want a model that is good at code generation, now we will give it high quality, long context coding datasets at this stage still using next token prediction.
+
+Part of extending models on longer context/ sequences involves extending positional encoding methods like RoPE. If we train short context models on long context inputs without any adaptation, then the model will struggle. One such adaptation is called YaRN (Yet another RoPE extensioN). Length is scaled up via a curriculum, we start from 4k tokens and move to 32k, 128k, 1 million tokens and so on.
+
+## Post Training
+
+Post-training transitions the model from a raw text-predictor into a controllable, helpful assistant. With modern frontier models acting as "hybrid" reasoning engines (capable of both instant chat and long-form thinking), a single-stage fine-tuning process is unstable in practice.
+
+Modern models must natively support two different operational modes - thinking and non-thinking. If we attempt to train a model on both behaviours simultaneously using a flat dataset, the capabilities cannibalise each other. The model becomes confused. For a simple query like _"What is the capital of France?"_, it might spin into a 400-token existential reasoning loop before answering. For a complex math problem, it might skip the thinking entirely and output a wrong answer.
+
+Post-training requires **isolated optimisation followed by fusion**.
+- **Stage 1 (Isolation):** Engineers train separate, specialised "expert" variants or use rule-based reinforcement learning (RL) to develop the deep reasoning trace capability in a vacuum.
+- **Stage 2 (Fusion):** They use distillation techniques to merge these conversational and deep-thinking behaviours into a single weight checkpoint.
+- **Stage 3 (Routing):** They apply final alignment to teach the model _when_ to trigger each mode based on the user's prompt or specified token budgets.
+
+Moreover, splitting post-training into separate stages allows engineers to leverage the right feedback loops at the right time:
+
+- **The Verifiable RL Stage:** The model is subjected to intense, automated Reinforcement Learning (like RLVR with GRPO, or rejection sampling) using hard math and coding environments. Because the feedback is objective, the model's pure logical reasoning ceiling can be pushed to its absolute limit without human bottlenecks.
+- **The Preference Alignment Stage:** Once the model is highly intelligent, it undergoes a separate alignment stage (using DPO or PPO) focused on human preferences, safety guardrails, tone, and formatting constraints.
+
+## Case Study: Qwen 3
+
+The Qwen3 models are pre-trained through a three-stage process: 
+
+1. General Stage (S1): At the first pre-training stage, all Qwen3 models are trained on over 30 trillion tokens using a sequence length of 4,096 tokens. At this stage, the models have been fully pre-trained on language proficiency and general world knowledge, with training data covering 119 languages and dialects.
+
+2. Reasoning Stage (S2): To further improve the reasoning ability, we optimize the pre-training corpus of this stage by increasing the proportion of STEM, coding, reasoning, and synthetic data. The models are further pre-trained with about 5T higher-quality tokens at a sequence length of 4,096 tokens. We also accelerate the learning rate decay during this stage. 
+
+3. Long Context Stage: In the final pre-training stage, we collect high-quality long context corpora to extend the context length of Qwen3 models. All models are pre-trained on hundreds of billions of tokens with a sequence length of 32,768 tokens. The long context corpus includes 75% of text between 16,384 to 32,768 tokens in length, and 25% of text between 4,096 to 16,384 in length. Following Qwen2.5 (Yang et al., 2024b), we increase the base frequency of RoPE from 10,000 to 1,000,000 using the ABF technique (Xiong et al., 2023). Meanwhile, we introduce YARN (Peng et al., 2023) and Dual Chunk Attention (DCA, An et al., 2024) to achieve a four-fold increase in sequence length capacity during inference.
+
+The post-training pipeline of Qwen3 is strategically designed with two core objectives: 
+1. Thinking Control: This involves the integration of two distinct modes, namely the “non-thinking” and “thinking” modes, providing users with the flexibility to choose whether the model should engage in reasoning or not, and to control the depth of thinking by specifying a token budget for the thinking process. 
+2. Strong-to-Weak Distillation: This aims to streamline and optimise the post-training process for lightweight models. By leveraging the knowledge from large-scale models, we substantially reduce both the computational costs and the development efforts required for building smaller scale models.
+
+
+![](./images/qwen3_posttraining_pipeline.png)
+
+## Distillation
+
+Involves using a larger (teacher) model giving responses to a set of inputs which create a dataset. This dataset will be used to train smaller (student) models via SFT. Hard distillation trains a student model on the tokens generated by the teacher LLM. Soft distillation trains the student LLM on logit values over the vocabulary at each token generation step. In other words, for a given input, we want the student to have its own softmax probability distribution (for each token position) to match the teacher's as closely as possible.
+
+Off-Policy Distillation involves having the dataset of inputs ahead of time, obtaining teacher model completions and using that dataset downstream. On-Policy involves generating responses during training: the student model generates a completion to a prompt, and the teacher is then given that same completion and produces its own next-token distribution at each position of the student's rollout. The student updates its parameters so its per-token distributions match the teacher's at the positions the student actually visited.
+
+The On/Off-Policy and Hard/Soft approaches are taken together, they can be seen as axes or combinations. We can have Off-Policy Models distilled via Hard Distillation, Off-Policy Models distilled via Soft Distillation, On-Policy Models distilled via Hard Distillation and On-Policy Models distilled via Soft Distillation. 
+
+With hard distillation, we create a dataset for training the student model. In Raschka's example, 12,000 math problems are used for training and the model is evaluated on the external MATH-500 benchmark. The training problems are given to an existing reasoning model, DeepSeek-R1 (teacher model) and collect its response as training targets.
+
+![](./images/distillation_dataset.png)
+
+The teacher response becomes the target sequence — at each position, the student's predicted distribution is scored against the teacher's token at that position.
+
+Take a model input, $x_i$, and give it to teacher model $f_i$ to get a sequence of generated response tokens. These tokens become the targets. The student model $f_j$ is not asked to generate anything at training time; it is instead fed the prompt and the teacher's response as a single sequence, and at every response position we compare the student's predicted distribution against the teacher's token to compute training signal.
+
+For a student model, it is fed the prompt combined with the teacher generated completion as the target sequence and the loss is computed via next token cross entropy. The paradigm used for fine tuning: a student model is supervised fine tuning (prompt masked, response tokens have loss computed).
+
+**Evaluation** in this example involves taking a single instance from the test dataset which is a (prompt, completion) pair. The trained student model generates a response. A rules based verifier script is used to compare the student's answer against the ground truth completion. If it matches, we score it a 1 else 0. E.g. If a reference completion is '14' and the student model is '14' we score it 1. We compute overall accuracy over the dataset.
+
+# Multi-Teacher On-Policy Distillation (MOPD)
+
+Multi-teacher on-policy distillation (MOPD), is becoming a popular method that combines multiple, diverse skills into a final model. The Chinese lab Xiaomi with its MiMo-V2-Flash model was the first to document a modern MOPD pipeline.
+
+  $$\text{Base} \rightarrow \text{SFT} \rightarrow \begin{cases} \text{SFT Teacher 1} \rightarrow \text{RL Teacher 1} \\ \text{SFT Teacher 2} \rightarrow \text{RL Teacher 2} \\ \dots \\ \text{SFT Teacher N} \rightarrow \text{RL Teacher N} \end{cases} \rightarrow \text{Final Model}$$
+  
+$$\text{Domain SFT} \quad \quad \quad \quad \text{Domain RL} \quad \quad \quad \text{MOPD}$$ 
+First, we perform general SFT. Then we perform domain specific teacher training via SFT & RL and use multi-teacher on-policy distillation to merge them to a final model. MOPD splits training into specialist tracks first & then merges the knowledge back.
+
+From the SFT model, make N copies of it. One for each skill we care about - say Novelist (Long form writer), Coding agent, and Mathematical reasoning. Each copy gets fed large data for only its specific domain. Each specialist then goes RL finetuning for its domain. Since the post training process is isolated, labs can use tailored reward systems that don't work well if mixed together.
+
+- **Model 1:** SFT only on long form literature. During RL, it is rewarded for being engaging & nuanced (for instance)
+- **Model 2:** SFT only on GH repositories & coding puzzles. During RL, the model generated code (rollout) gets rewarded only if the code runs & passes unit tests.
+- **Model 3:** SFT only on competition mathematics problems. During RL, model is rewarded only if final answer is exact.
+
+MOPD uses $N$ models, called teachers to coach a single model. The student model generates responses to a set of inputs/prompts and a teacher model will correct the student model. When a student model receives a prompt, the system routes the prompt to the appropriate teacher model to assess the student model response.
+
+**Example 1**: Let the general SFT model be the student and let 
+* prompt 1 be coding (teacher model 2)
+* Prompt 2 be creative writing (teacher model 1)
+* Prompt 3 be math (teacher model 3)
+
+When the student model produces a response $r^{s}_{1}$ for prompt 1, the teacher model 2 compares the token probability distribution for each token in $r^{s}_{1}$ against its own probabilities. The student model will update its parameters to match teacher model 2 distribution.
+
+By doing this across many prompts from all domains simultaneously, the single final model absorbs the peak abilities of all separate RL teachers.
+
+The teacher's token probability distribution acts as a dense training signal which adjusts student model weights on the rollout student model generated. The on-policy distillation loop is
+
+1) Student generate rollout: Given prompt $x$, the student model samples a response $y = (y_1, ..., y_T)$ from its current policy $\pi_{\theta}(\cdot|x, y_{<t})$
+2) A routed specialist teacher model $T_k$ runs a forward pass over $(x, y)$ and outputs the next token prediction $P_{T_k}(\cdot|x, y_{<t})$ at every token position $t$.
+
+3) At each token $t$, minimise divergence between student and teacher model distributions over the vocabulary
+
+$$\mathcal{L}_{OPD}(\theta) = \mathbb{E}_{y \sim \pi_{\theta}} \left[ \sum_{t=1}^{T} D_{KL}(\pi_{\theta}(\cdot \mid x, y_{<t}) \parallel P_{T_{k}}(\cdot \mid x, y_{<t})) \right]$$
+
+4) Backpropagate $\nabla_{\theta} \mathcal{L}_{OPD}$ into $\theta$
+
+**Note**: On step 2: $(x, y)$ is a fixed prompt plus student completion fed into the teacher, with causal masking. It is receiving the prompt with tokens from the student answer. For instance,
+  
+  * $t=1$: $T_k$ receives $x$ to compute a probability distribution corresponding to the next token $y_1$ (next token after $x$). The student already has its own distribution $\pi_{\theta}(\cdot \mid x)$. We compute KL divergence between distributions $D_{KL}(\pi_{\theta}(\cdot \mid x) \parallel P_{T_k}(\cdot \mid x))$
+  
+  * $t=2$: $T_k$ receives $(x, y_1)$ (student's actual first token $y_1$) and computes a probability distribution corresponding to the next token $y_2$. We compute KL divergence $D_{KL}(\pi_{\theta}(\cdot \mid x, y_1) \parallel P_{T_k}(\cdot \mid x, y_1))$
+  
+  * $\dots$
+  
+  * $t=T$: $T_k$ receives $(x, y_1, \dots, y_{T-1})$. We compute KL divergence $D_{KL}(\pi_{\theta}(\cdot \mid x, y_1, \dots, y_{T-1}) \parallel P_{T_k}(\cdot \mid x, y_1, \dots, y_{T-1}))$
+
+
+## References
+
+1. Unsloth. *Reinforcement Learning Guide.* [https://docs.unsloth.ai/basics/reinforcement-learning-guide](https://docs.unsloth.ai/basics/reinforcement-learning-guide)
+2. Raschka, S. *Build a Large Language Model (From Scratch).* Manning Publications, 2024. [https://www.manning.com/books/build-a-large-language-model-from-scratch](https://www.manning.com/books/build-a-large-language-model-from-scratch)
+3. Raschka, S. *Build a Reasoning Model (From Scratch).* Manning Publications, 2026. [https://www.manning.com/books/build-a-reasoning-model-from-scratch](https://www.manning.com/books/build-a-reasoning-model-from-scratch)
+4. Lambert, N. *Reinforcement Learning from Human Feedback (The RLHF Book).* [https://rlhfbook.com](https://rlhfbook.com) — MOPD discussion in [Chapter 3: Training Overview](https://rlhfbook.com/c/03-training-overview#transition-to-mopd-and-agents).
+5. *LLM Training Lecture.* [https://www.youtube.com/watch?v=S3bCDcJhz4s&list=PLakGfbKCei80&index=5](https://www.youtube.com/watch?v=S3bCDcJhz4s&list=PLakGfbKCei80&index=5)
+
