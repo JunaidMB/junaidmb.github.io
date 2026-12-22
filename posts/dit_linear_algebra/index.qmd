@@ -1,0 +1,952 @@
+---
+title: "DiT: A Linear Algebra perspective"
+author: "Junaid Butt"
+date: "2026-12-22"
+image: "./images/dit_overview.png"
+---
+
+## Introduction
+
+Buckle in because this is going to be lengthy, and keep a pencil handy. 
+
+The goal of DiT is to generate images via a strategy called class-conditional image generation.
+
+Given a dataset, such as ImageNet, with $1.28$ million photographs each labelled with one of $K = 1000$ labels (golden retriever, volcano, ...), We want a system that when handed a class label $y$ and a source of randomness, produces a new $256 \times 256$ colour image that looks like a genuine photograph of class $y$.
+
+Formally, the dataset consists of samples from an unknown distribution $Pr(\text{image} \mid \text{label})$ and we want to sample from this distribution.
+
+An image is a point in $\mathbb{R}^{3 \times 256 \times 256}$. This is a large space, and the subset of this space occupied by plausible looking photographs is very small. A good image generator must
+
+i) Concentrate all its probability mass in the plausible region, such that sampling from it yields a plausible image.
+
+ii) Cover the region's diversity and do so from finite data without memorising.
+
+## Diffusion Paradigm
+
+Diffusion models reduce generation to denoising via 2 processes:
+
+1) A forward process that gradually destroys a real image via Gaussian noise over $T_{\text{max}} = 1000$ small steps, terminating at pure noise. It is designed corruption.
+
+2) A learned reverse process starts from pure noise and progressively removes noise to obtain a clean image.
+
+We have a neural network model estimates how much noise to remove at a given step. This model is called a denoiser.
+
+The denoiser operates at every noise level and must be steerable by a class label (conditional generation). Before DiT, the U-Net model is used as a denoiser.
+
+DiT replaces the U-Net with a plain Vision-Transformer style model. A DiT operates in a latent space of a frozen pretrained autoencoder vs raw pixels. Secondly, the timestep and class label enter every model block via a mechanism called adaLN-zero.
+
+DiT names the network, but what generates images is the system around it. As a function
+
+$f: (\mathbf{x}_t, t, y) \to (\mathbf{\epsilon}_\theta, \mathbf{v})$
+
+where
+- $\mathbf{x}_t$ is a noised latent. Typically of dimensions $4 \times 32 \times 32$
+- $t \in \mathbb{Z}^+$ is a scalar in $\{1, \dots, 1000\}$, tells us what noise level $x_t$ is at
+- $y \in \mathbb{Z}^+$ is a scalar in $\{1, \dots, K\} \cup \{\varnothing\}$ that denotes a class label (or null for unconditional generation)
+
+- $\mathbf{\epsilon}_\theta$ is a $4 \times 32 \times 32$ estimate of the noise contained is $\mathbf{x}_t$
+- $\mathbf{v}$ is a $4 \times 32 \times 32$ per-entry parameter for the reverse step's variance
+
+For the full system wraps the network in 2 fixed components:
+
+1. **Sampler**: Given a label $y$ and a random seed, we use a sampler (via DiT) to output a latent tensor $x_0 \in \mathbb{R}^{4 \times 32 \times 32}$.
+2. **VAE decoder**: Takes the latent and uses a decoder to output an image $\in \mathbb{R}^{3 \times 256 \times 256}$ of the original dimensions.
+
+The 2 outputs $(\mathbf{\epsilon}_\theta, \mathbf{v})$ have 2 roles based on if we're training or at inference
+
+1. Training: $\epsilon_\theta$ is regressed onto the true $\epsilon$ (noise) E.g. $\|\epsilon - \epsilon_\theta\|^2$. $v$ (variance) is trained via a KL term to calibrate a reverse steps variance
+2. Inference / Sampling: Start from pure noise $x_{1000} \sim \mathcal{N}(0, I)$ and a chosen label. Model is called $\sim 250$ times, each call's $(\epsilon_\theta, v)$ parameterises one Gaussian reverse step
+
+## Our Approach: DiT as Linear Algebra
+
+We'll treat DiT as a chain of matrix operations on shape-annotated tensors. Four conventions hold throughout:
+
+1. **Row-token layout.** Latents become a matrix $X \in \mathbb{R}^{T \times d}$ whose row $i$ holds token $i$, matching PyTorch's `.shape == (T, d)`.
+2. **Learned linear maps act on the right:** $Y = XW + \mathbf{1}_T b$ with $W \in \mathbb{R}^{d_{\text{in}}\times d_{\text{out}}}$, $b \in \mathbb{R}^{1\times d_{\text{out}}}$. The only exception is one-hot row selection from the class embedding table (a left multiplication); we flag it where it occurs.
+3. **Broadcasting as rank-one products.** Adding a row vector $v$ to every row of $X$ is $X + \mathbf{1}_T v \in \mathbb{R}^{T\times d}$, with $\mathbf{1}_T \in \mathbb{R}^{T\times 1}$. Elementwise product is $\odot$.
+4. **Entry-wise functions stated entry-wise.** SiLU, GELU, LayerNorm standardization, softmax — each is defined on a single entry (or row, for softmax/LN) and applied independently.
+
+A small $T = d = 4$ toy example runs alongside every formula so the numbers can be checked by hand.
+
+## Overview of DiT
+
+The DiT can be conceived as one function
+$$DiT(\mathbf{x}_t, t, y) = (\mathbf{\epsilon}_\theta, \mathbf{v})$$
+The diagram of the DiT model (not the entire system) is shown as 
+
+![Figure 1](./images/dit_overview.png)
+
+
+The input is one image $\mathbf{x} \in \mathbb{R}^{3 \times 256 \times 256}$ and its class label $y \in \{1, ..., 1000\}$. Next, a frozen pretrained VAE encoder compresses the image into a latent
+$$\mathbf{x}_0 \in \mathbb{R}^{4 \times 32 \times 32}$$
+Everything the transformer does, happens at this size. Let's dive into the components of the model.
+
+## The Reference Configuration: DiT-XL/2
+
+The paper I'm taking as inspiration is Peebles & Xie, *Scalable Diffusion Models with Transformers* (ICCV 2023; [arXiv:2212.09748](https://arxiv.org/abs/2212.09748)) it is the work that introduced DiT by replacing the U-Net denoiser in latent diffusion with a plain Vision Transformer, and showed FID scales predictably with transformer compute (Gflops). Reference code can be seen at [`facebookresearch/DiT`](https://github.com/facebookresearch/DiT).
+
+It offers four sizes (S, B, L, XL) at three patch sizes ($p \in \{2, 4, 8\}$) — twelve variants in total. We follow the headline one, **DiT-XL/2**, which produced the paper's best FID on ImageNet $256^2$ class-conditional. Every dimension quoted below is one column of this table; the last column is the toy we hand-compute.
+
+| symbol | meaning | DiT-XL/2 | our toy |
+|---|---|---|---|
+| $C\times I\times I$ | latent size (after VAE encoder) | $4\times 32\times 32$ | $1\times 4\times 4$ |
+| $p$, $T = (I/p)^2$ | patch side, token count | $2$, $256$ | $2$, $4$ |
+| $d$, $h$ | hidden size, attention heads | $1152$, $16$ | $4$, $1$ |
+| $N_{\text{blocks}}$ | DiT blocks | $28$ | $1$ |
+| $K$, $T_{\max}$ | classes, trained diffusion steps | $1000$, $1000$ | $2$, $4$ |
+| parameters | | ${\sim}675$M | tiny |
+
+"XL/2" means "XL size, patch $2$". The architecture is identical at both scales — only the matrix widths change.
+
+# Patchify, Linear Embed and Position Encoding
+
+The transformer wants a matrix whose row vectors are tokens. But the latent arrives as a spatial grid. When we patchify, we cut the grid into small square tiles, then we **flatten** each tile into a row vector.
+
+### Step 1: cut the grid into patches
+
+Partition the $I \times I$ latent into non-overlapping $p \times p$ tiles ("patches"). Since $p$ divides $I$, the tiles form a grid with $g = I/p$ patches per side, so there are
+
+$$
+T = g^2 = \left(\frac{I}{p}\right)^{\!2}
+$$
+
+patches in total. We index a patch by its position $(r, c)$. 
+### Step 2: order everything row-major
+
+For a $2 \times 2$ block, a row major flattening is
+
+$$
+\begin{bmatrix} a & b \\ c & d \end{bmatrix}
+\;\xrightarrow{\ \text{row-major flatten}\ }\;
+\begin{bmatrix} a & b & c & d \end{bmatrix},
+$$
+
+Each $p \times p$ patch is flattened row-major, giving $p^2$ values. When there are $C > 1$ channels, the flattening is done in **channel-outermost** order. This means that we take all $p^2$ values of channel 1 first, then all $p^2$ of channel 2, and so on — $p^2 C$ values per patch in total. You're laying the elements horizontally to form a row.
+
+Stacking the $T$ flattened patches as rows (in patch order) gives the **patch matrix**
+
+$$
+\mathrm{patchify} : \mathbb{R}^{C \times I \times I} \to \mathbb{R}^{T \times p^2 C},
+\qquad
+P = \begin{bmatrix}
+p_{11} & p_{12} & \cdots & p_{1,p^2C} \\
+\vdots & & & \vdots \\
+p_{T1} & \cdots & \cdots & p_{T,p^2C}
+\end{bmatrix}
+$$
+
+row $k$ holds the $p^2 C$ entries (across all channels) of patch $k$. The row pairs the patch values by channel. 
+
+**Toy Example**
+
+Let $I = 4$, $C = 1$, $p = 2$, so $g = 4/2 = 2$ patches per side and $T = 2^2 = 4$ patches. 
+Cut the latent along the dashed lines into its four $2\times2$ tiles:
+
+$$
+x_0 = \left[\begin{array}{cc|cc}
+0.1 & 0.2 & 0.3 & 0.4 \\
+0.5 & 0.6 & 0.7 & 0.8 \\
+\hline
+0.9 & 1.0 & 1.1 & 1.2 \\
+1.3 & 1.4 & 1.5 & 1.6
+\end{array}\right]
+\qquad\Longrightarrow\qquad
+\begin{array}{ll}
+\text{patch } (1,1)\!: \begin{bmatrix} 0.1 & 0.2 \\ 0.5 & 0.6 \end{bmatrix}
+&
+\text{patch } (1,2)\!: \begin{bmatrix} 0.3 & 0.4 \\ 0.7 & 0.8 \end{bmatrix}
+\\[2.2ex]
+\text{patch } (2,1)\!: \begin{bmatrix} 0.9 & 1.0 \\ 1.3 & 1.4 \end{bmatrix}
+&
+\text{patch } (2,2)\!: \begin{bmatrix} 1.1 & 1.2 \\ 1.5 & 1.6 \end{bmatrix}
+\end{array}
+$$
+
+Flatten each tile row-major:
+$$
+\begin{aligned}
+\text{patch } 1\!:\ \begin{bmatrix} 0.1 & 0.2 \\ 0.5 & 0.6 \end{bmatrix}
+&\longrightarrow (0.1,\ 0.2,\ 0.5,\ 0.6)
+&\qquad
+\text{patch } 2\!:\ \begin{bmatrix} 0.3 & 0.4 \\ 0.7 & 0.8 \end{bmatrix}
+&\longrightarrow (0.3,\ 0.4,\ 0.7,\ 0.8)
+\\[1ex]
+\text{patch } 3\!:\ \begin{bmatrix} 0.9 & 1.0 \\ 1.3 & 1.4 \end{bmatrix}
+&\longrightarrow (0.9,\ 1.0,\ 1.3,\ 1.4)
+&\qquad
+\text{patch } 4\!:\ \begin{bmatrix} 1.1 & 1.2 \\ 1.5 & 1.6 \end{bmatrix}
+&\longrightarrow (1.1,\ 1.2,\ 1.5,\ 1.6)
+\end{aligned}
+$$
+Stack the four flattened patches as rows 1–4:
+
+$$
+P = \begin{bmatrix}
+0.1 & 0.2 & 0.5 & 0.6 \\
+0.3 & 0.4 & 0.7 & 0.8 \\
+0.9 & 1.0 & 1.3 & 1.4 \\
+1.1 & 1.2 & 1.5 & 1.6
+\end{bmatrix} \in \mathbb{R}^{4 \times 4}.
+$$
+
+### Patch Embedding
+
+Every patch row is mapped to a $d$-dimensional token by one linear map
+
+$$
+X_{\text{emb}} = P\,W_E + \mathbf{1}_T\, b_E,
+\qquad
+P \in \mathbb{R}^{T \times p^2C},\;
+W_E \in \mathbb{R}^{p^2C \times d},\;
+b_E \in \mathbb{R}^{1 \times d},\;
+X_{\text{emb}} \in \mathbb{R}^{T \times d}.
+\tag{1}
+$$
+$W_E$ is a learned matrix
+
+### Positional Embedding
+
+DiT uses sinusoidal positional encodings. For the token at grid position $(r, c)$, define frequencies
+
+$$
+\omega_j = 10000^{-\frac{j-1}{d/4}}, \qquad j = 1, \dots, d/4 .
+$$
+
+The positional row vector allocates half its $d$ entries to the column coordinate and half to the row coordinate, each half split into sines and cosines:
+
+$$
+E_{\text{pos}}(r,c) = \bigl(
+\underbrace{\sin(c\,\omega_1), \dots, \sin(c\,\omega_{d/4})}_{d/4},\;
+\underbrace{\cos(c\,\omega_1), \dots, \cos(c\,\omega_{d/4})}_{d/4},\;
+\underbrace{\sin(r\,\omega_1), \dots}_{d/4},\;
+\underbrace{\cos(r\,\omega_1), \dots}_{d/4}
+\bigr) \in \mathbb{R}^{1 \times d}.
+$$
+
+Stacking the $T$ rows in patch order gives $E_{\text{pos}} \in \mathbb{R}^{T \times d}$, and the block input is the matrix sum
+
+$$
+X = X_{\text{emb}} + E_{\text{pos}} \in \mathbb{R}^{T \times d}. \tag{2}
+$$
+
+Note: $E_{\text{pos}}$ requires $d$ divisible by 4.
+
+# Conditioning for the Label and Timestep Embeddings
+
+![Figure 2](./images/dit_conditioning.png)
+
+DiT is a conditional model, the same network must denoise at every noise level $t \in \{1, \dots, 1000\}$ and for every class $y \in \{1, \dots, K\}$. Both conditions are compressed into a single row vector
+
+$$
+\mathbf{c} = \mathbf{t}_{\text{emb}} + \mathbf{y}_{\text{emb}} \in \mathbb{R}^{1 \times d},
+$$
+$\mathbf{c}$ will be injected into every model block through adaLN-Zero. The timestep and class take 2 paths.
+
+### Timestep conditioning
+
+The raw timestep is a single integer. Feeding a bare scalar into a network makes it hard for the model to resolve both small differences ($t = 3$ vs $t = 5$) and large ones ($t = 10$ vs $t = 900$) with the same weights. 
+
+The standard remedy (from the original Transformer) is to expand $t$ into a vector of sines and cosines at geometrically spaced frequencies. Some coordinates vary fast in $t$ and others slowly.
+
+Fix an even frequency-embedding size $F$ and frequencies
+
+$$
+\omega_j = 10000^{-\frac{j-1}{F/2}}, \qquad j = 1, \dots, F/2 .
+$$
+
+The frequency embedding of $t$ is the row vector
+
+$$
+f(t) = \bigl(\cos(t\,\omega_1),\ \dots,\ \cos(t\,\omega_{F/2}),\ \sin(t\,\omega_1),\ \dots,\ \sin(t\,\omega_{F/2})\bigr) \in \mathbb{R}^{1 \times F}.
+\tag{3}
+$$
+
+Every entry is a fixed scalar function of $t$; nothing here is learned. The input is a scalar $t$ and the output is a vector $\mathbb{R}^{1 \times F}$.
+
+The learned part is a 2 layer MLP applied to $f(t)$ — two right multiplications with an elementwise SiLU between them:
+
+$$
+t_{\text{emb}} = \mathrm{SiLU}\bigl(f(t)\,W_1^{(t)} + b_1^{(t)}\bigr)\,W_2^{(t)} + b_2^{(t)},
+\tag{4}
+$$
+
+$$
+W_1^{(t)} \in \mathbb{R}^{F \times d},\quad
+W_2^{(t)} \in \mathbb{R}^{d \times d},\quad
+b_1^{(t)}, b_2^{(t)}, t_{\text{emb}} \in \mathbb{R}^{1 \times d},
+$$
+
+where $\mathrm{SiLU}$ is applied to every entry of its $1 \times d$ argument.
+
+### Class Label Conditioning
+
+Class information enters through a learned **embedding table**
+
+$$
+W_y = \begin{bmatrix}
+w_{11} & \cdots & w_{1d} \\
+\vdots & & \vdots \\
+w_{K+1,1} & \cdots & w_{K+1,d}
+\end{bmatrix} \in \mathbb{R}^{(K+1) \times d},
+$$
+
+one row per class **plus one extra row** indexed $K+1$ (index $K$ when counting from 0) is the **null class** $\varnothing$. To select a given label $y$ means selecting the corresponding row which mathematically is a left multiplication of $W_y$ by one-hot row vector $e_y \in \mathbb{R}^{1 \times (K+1)}$, with a 1 in the position of y and 0 elsewhere.
+
+$$y_{\text{emb}} = e_y\, W_y \in \mathbb{R}^{1 \times d},
+\qquad
+\mathbb{R}^{1\times(K+1)} \cdot \mathbb{R}^{(K+1)\times d} = \mathbb{R}^{1\times d}.
+\tag{5}$$
+
+> During training, with probability $0.1$, the true label is **replaced by the null index**. On those samples the model receives no class information, so it is forced to learn the *unconditional* denoiser $\mathbf{\epsilon}_\theta(\mathbf{x}_t, \varnothing)$ alongside the conditional one $\mathbf{\epsilon}_\theta(\mathbf{x}_t, y)$. As we'll see later, guidance extrapolates *away* from the unconditional prediction toward the conditional one, and both must come from the same network.
+
+### The conditioning vector
+
+The two embeddings are added as $1 \times d$ row vectors:
+
+$$
+\mathbf{c} = \mathbf{t}_{\text{emb}} + \mathbf{y}_{\text{emb}} \in \mathbb{R}^{1 \times d},
+$$
+
+# DiT Block
+
+![](./images/dit_block.png)
+When we arrive at this step, we have the following objects
+
+$$X \in \mathbb{R}^{T \times d},\ \mathbf{c} \in \mathbb{R}^{1 \times d}$$
+A DiT block is a map
+
+$$
+\mathrm{Block} : \underbrace{\mathbb{R}^{T \times d}}_{X} \times \underbrace{\mathbb{R}^{1 \times d}}_{c} \to \mathbb{R}^{T \times d},
+$$
+
+and the full network is $N_{\text{blocks}}$ of them applied in sequence. The block is a standard pre-norm transformer block with one modification - **adaLN-Zero**, and this is where all conditioning enters. 
+
+## LayerNorm
+
+For each **row** $x_i = (x_{i1}, \dots, x_{id})$ of $X \in \mathbb{R}^{T\times d}$, compute that row's mean and variance,
+
+$$
+\mu_i = \frac{1}{d} \sum_{j=1}^{d} x_{ij},
+\qquad
+\sigma_i^2 = \frac{1}{d} \sum_{j=1}^{d} (x_{ij} - \mu_i)^2,
+$$
+
+and standardize every entry of the row:
+
+$$
+\bigl[\mathrm{LN}(X)\bigr]_{ij} = \frac{x_{ij} - \mu_i}{\sqrt{\sigma_i^2 + \epsilon}},
+\qquad \epsilon = 10^{-6}.
+$$
+
+Each row is treated independently. At this point, out input is $\mathbb{R}^{T\times d}$ and our output remains $\mathbb{R}^{T\times d}$ every row of the output having mean $0$ and variance $\approx 1$. Standard LayerNorm follows this with a learned per-column scale and shift governed by $\gamma, \beta$. 
+
+With DiT, the scale and shift will instead be *computed from the conditioning vector* $\mathbf{c}$. That is the whole idea of adaLN where the condition steers the network by setting the normalization statistics every token is re-expanded with.
+
+**Example 2**: Let's see an illustration to keep stock of where we are. Suppose our input $X$ is
+
+$$X = X_{\text{emb}} + E_{\text{pos}} =
+\begin{bmatrix}
+0.856 & 0.464 & -0.193 & 0.642 \\
+1.955 & -0.399 & -0.380 & 0.466 \\
+1.886 & -1.149 & -0.099 & -0.521 \\
+2.985 & -2.012 & -0.286 & -0.696
+\end{bmatrix}.$$
+Take the mean and variance of row 1
+
+
+$$
+\mu_1 = \frac{0.856 + 0.464 - 0.193 + 0.642}{4} = \frac{1.769}{4} = 0.442,
+$$
+
+$$
+\sigma_1^2 = \frac{(0.414)^2 + (0.022)^2 + (-0.635)^2 + (0.200)^2}{4}
+= \frac{0.171 + 0.000 + 0.404 + 0.040}{4} = 0.154,
+$$
+$$\sqrt{\sigma_1^2 + \epsilon} = 0.392$$
+
+(the parenthesized values are the deviations $x_{1j} - \mu_1$). Dividing each component by deviation $0.392$ gives row 1 of the result. 
+
+$$
+\frac{0.414}{0.392} = 1.055, \quad
+\frac{0.022}{0.392} = 0.055, \quad
+\frac{-0.635}{0.392} = -1.620, \quad
+\frac{0.200}{0.392} = 0.510 
+$$
+
+
+
+Rows 2–4 get the same treatment with **their own** $\mu_i, \sigma_i$.
+
+$$
+\mathrm{LN}(X) = \begin{bmatrix}
+1.055 & 0.055 & -1.620 & 0.510 \\
+1.613 & -0.846 & -0.825 & 0.058 \\
+1.636 & -1.038 & -0.113 & -0.485 \\
+1.625 & -1.093 & -0.154 & -0.378
+\end{bmatrix}.
+$$
+## Scale and Shift
+
+Next, let's see what role adaLN-Zero has. The LN (LayerNorm) block owns one learned linear map from the conditioning vector to 6 modulation vectors. Define
+
+$$
+\mathbf{c}' = \mathrm{SiLU}(\mathbf{c})\,W_{\text{mod}} + b_{\text{mod}},
+\qquad
+W_{\text{mod}} \in \mathbb{R}^{d \times 6d},\;
+b_{\text{mod}} \in \mathbb{R}^{1 \times 6d},\;
+\mathbf{c}' \in \mathbb{R}^{1 \times 6d},
+$$
+
+which is split ("chunked") into six consecutive $1 \times d$ pieces:
+
+$$
+\mathbf{c}' = \bigl(\underbrace{\beta_1}_{\text{shift}} \mid \underbrace{\gamma_1}_{\text{scale}} \mid \underbrace{\alpha_1}_{\text{gate}} \mid \underbrace{\beta_2}_{\text{shift}} \mid \underbrace{\gamma_2}_{\text{scale}} \mid \underbrace{\alpha_2}_{\text{gate}}\bigr),
+\qquad \text{each} \in \mathbb{R}^{1 \times d}. \tag{6}
+$$
+
+Put another way, this single row vector is cut into 6 pieces. As we'll see later, Subscript 1 modulates the attention branch, subscript 2 the MLP branch.
+
+The scale/shift pair re-expands the standardised tokens, with the broadcasts written as rank-one matrices
+
+$$
+\mathrm{modulate}(X;\, \gamma, \beta)
+= X \odot \bigl(\mathbf{1}_T(\mathbf{1}_{1\times d} + \gamma)\bigr) + \mathbf{1}_T\,\beta
+\tag{7}
+$$
+
+where
+$\mathbf{1}_T \in \mathbb{R}^{T\times1}$
+$\mathbf{1}_{1\times d} + \gamma \in \mathbb{R}^{1\times d}$
+$\mathrm{modulate}(X;\, \gamma, \beta) \in \mathbb{R}^{T \times d}$
+
+Both $\mathbf{1}_T(\mathbf{1}_{1\times d}+\gamma)$ and $\mathbf{1}_T\beta$ are rank-one $T \times d$ matrices replicating a row vector into every row. 
+
+Entry-wise we compute $[\mathrm{modulate}(X)]_{ij} = x_{ij}(1 + \gamma_j) + \beta_j$. Column $j$ of every token is scaled by $1+\gamma_j$ and shifted by $\beta_j$. Input and Output remain at $\mathbb{R}^{T\times d}$.
+
+**Toy example** for modulate
+
+Let ($d=4$, so $\mathbf{c}' \in \mathbb{R}^{1\times24}$). $\mathbf{c}'$ is a concatenation of the vectors below/ the vectors below decompose $\mathbf{c}'$. 
+
+$$
+\beta_1 = \begin{bmatrix} 0.416 & 0.598 & 0.433 & -0.375 \end{bmatrix}, \quad
+\gamma_1 = \begin{bmatrix} 0.697 & -0.509 & -0.570 & 0.491 \end{bmatrix},
+$$
+
+$$
+\alpha_1 = \begin{bmatrix} 0.022 & 0.649 & 0.677 & -0.313 \end{bmatrix}, \quad
+\beta_2 = \begin{bmatrix} 0.872 & 0.118 & 0.106 & 0.060 \end{bmatrix},
+$$
+
+$$
+\gamma_2 = \begin{bmatrix} -0.352 & -0.052 & 1.678 & -0.139 \end{bmatrix}, \quad
+\alpha_2 = \begin{bmatrix} -0.391 & -0.245 & -0.236 & -0.442 \end{bmatrix}.
+$$
+
+
+$$
+\tilde X = \mathrm{modulate}(\mathrm{LN}(X);\, \gamma_1, \beta_1) =
+\begin{bmatrix}
+2.207 & 0.625 & -0.263 & 0.385 \\
+3.153 & 0.183 & 0.079 & -0.288 \\
+3.192 & 0.089 & 0.385 & -1.097 \\
+3.173 & 0.062 & 0.367 & -0.938
+\end{bmatrix}.
+$$
+
+Check entry $(1,1)$ from $X$: $x_{11}(1 + \gamma_1[1]) + \beta_1[1] = 1.055 \cdot (1 + 0.697) + 0.416 = 2.207$.
+
+## Attention
+
+This section is standard multi head attention explained very well elsewhere. We will denote the output of this block as 
+
+$$Attn(\tilde X) \in \mathbb{R}^{T \times d}$$
+To keep our toy examples alive, we'll assign a value to this
+
+$$Attn(\tilde X) = \begin{bmatrix}
+0.303 & -2.715 & 1.894 & 0.622 \\
+0.349 & -2.419 & 1.849 & 0.506 \\
+0.366 & -2.309 & 1.832 & 0.464 \\
+0.363 & -2.331 & 1.835 & 0.472
+\end{bmatrix}$$
+
+## Gate Residual
+
+The attention output is gated by $\alpha_1$ (elementwise, per column, broadcast to all rows) before being added back:
+
+$$
+X' = X + (\mathbf{1}_T\, \alpha_1) \odot \mathrm{Attn}(\tilde X) \in \mathbb{R}^{T \times d}.
+\tag{8}
+$$
+
+**Toy example:**
+
+$$
+X' = \begin{bmatrix}
+0.862 & -1.297 & 1.090 & 0.447 \\
+1.963 & -1.968 & 0.873 & 0.308 \\
+1.895 & -2.647 & 1.142 & -0.666 \\
+2.994 & -3.524 & 0.957 & -0.844
+\end{bmatrix}.
+$$
+
+Check entry $(1,2)$:
+$x_{12} + (1 \cdot \alpha_1[2]) \odot Attn(\tilde X)[1, 2] = 0.464 + 0.649 \cdot (-2.715) = -1.298$ (matches $-1.297$ up to the 3-decimal rounding of the printed factors). 
+
+## MLP branch
+
+The second half of the block repeats the same pattern with the position-wise MLP in place of attention (notice we get different pieces of the conditioning vector, subscript 2). The output of this part of the block is
+
+$$
+X'' = X' + (\mathbf{1}_T\,\alpha_2) \odot \mathrm{MLP}\bigl(\tilde X'\bigr),
+\tag{9}
+$$
+
+where
+$\tilde X' = \mathrm{modulate}(\mathrm{LN}(X'); \gamma_2, \beta_2) \in \mathbb{R}^{T \times d}$
+
+Now the MLP on its own.
+$$
+\mathrm{MLP}(\tilde X') = \mathrm{GELU}\bigl(\tilde X' W_1 + \mathbf{1}_T b_1\bigr)\, W_2 + \mathbf{1}_T b_2,
+\qquad
+W_1 \in \mathbb{R}^{d \times 4d},\;
+W_2 \in \mathbb{R}^{4d \times d}
+$$
+
+with GELU applied to every entry of the $T \times 4d$ hidden matrix. 
+
+The expansion factor 4 is the transformer default. The MLP acts on each token row independently, no mixing across tokens, so attention and MLP divide the labor: attention moves information *between* positions, the MLP transforms features *within* each position.
+
+**Toy example.** The hidden matrix is $H = \mathrm{GELU}(\tilde X' W_1 + \mathbf{1}_4 b_1) \in \mathbb{R}^{4 \times 16}$, since it's a big matrix we'll save space and not express it and $T=4$.
+
+$$
+MLP(\tilde X^{'}) = HW_2 + \mathbf{1}_4 b_2 = \begin{bmatrix}
+0.024 & 0.061 & -0.105 & 1.560 \\
+0.391 & 0.834 & -0.656 & 1.449 \\
+0.164 & 0.546 & -0.258 & 1.528 \\
+0.335 & 0.878 & -0.547 & 1.431
+\end{bmatrix},
+$$
+
+$$X''= X' + (\mathbf{1}_T\,\alpha_2) \odot \mathrm{MLP}\bigl(\tilde X'\bigr) $$
+
+$$X^{''} = \begin{bmatrix}
+0.862 & -1.297 & 1.090 & 0.447 \\
+1.963 & -1.968 & 0.873 & 0.308 \\
+1.895 & -2.647 & 1.142 & -0.666 \\
+2.994 & -3.524 & 0.957 & -0.844
+\end{bmatrix} + \begin{bmatrix} -0.391 & -0.245 & -0.236 & -0.442 \\
+-0.391 & -0.245 & -0.236 & -0.442 \\
+-0.391 & -0.245 & -0.236 & -0.442\\
+-0.391 & -0.245 & -0.236 & -0.442\\
+\end{bmatrix}  \odot \begin{bmatrix}
+0.024 & 0.061 & -0.105 & 1.560 \\
+0.391 & 0.834 & -0.656 & 1.449 \\
+0.164 & 0.546 & -0.258 & 1.528 \\
+0.335 & 0.878 & -0.547 & 1.431
+\end{bmatrix} $$
+
+$$X^{''} = \begin{bmatrix}
+0.853 & -1.312 & 1.115 & -0.242 \\
+1.809 & -2.172 & 1.028 & -0.333 \\
+1.830 & -2.780 & 1.203 & -1.341 \\
+2.863 & -3.739 & 1.086 & -1.477
+\end{bmatrix}. $$
+
+
+Check entry $(1,4)$ of the gated residual by hand:
+
+$$
+[X'']_{14} = 0.447 + (-0.442)(1.560) = 0.447 - 0.690 = -0.243 \approx -0.242 . ✓
+$$
+
+$X''$ is the block output. In the real model, it is the input to the next of 28 blocks but in our toy model, it is the input to the final layer.
+
+$$x^{''}_{14} = x^{'}_{14} + \alpha_2[4] \cdot MLP(\tilde X^{'})_{14} = 0.447 + (-0.442)(1.560) = -0.243 \approx -0.242$$
+
+# Final Layer
+
+![Figure 3](./images/dit_final_layer.png)
+
+After the last block, the model holds $T$ tokens of width $d$. The generator needs something latent-shaped: a prediction of the noise $\mathbf{\varepsilon}$ **and** a prediction $\mathbf{v}$ that parameterizes the reverse-process covariance — each of shape $C \times I \times I$.
+
+## LayerNorm
+
+Our input to the final layer is $X^{''}$. The final layer involves a couple of steps, starting with transforming and decomposing the conditioning vector $c \in \mathbb{R}^{1\times d}$ to a single row of length $2d$:
+
+$$
+c'_F \;=\; \mathrm{SiLU}(c)\, W_{\text{mod}}^{F} + b_{\text{mod}}^{F},
+\qquad
+W_{\text{mod}}^{F} \in \mathbb{R}^{d \times 2d},\;
+b_{\text{mod}}^{F} \in \mathbb{R}^{1 \times 2d},\;
+c'_F \in \mathbb{R}^{1 \times 2d}.
+$$
+
+Next, split the row into two equal halves. Write $c'_F$ entry by entry:
+
+$$
+c'_F = \bigl[\, c'_{F,1}\;\; c'_{F,2}\;\; \cdots \;\; c'_{F,2d}\, \bigr] \in \mathbb{R}^{1 \times 2d}.
+$$
+
+Then $\mathrm{chunk}_2$ slices it into two consecutive $1 \times d$ column-blocks:
+
+$$
+(\beta_F,\ \gamma_F) \;=\; \mathrm{chunk}_2(c'_F),
+\qquad
+\beta_F = \bigl[\, c'_{F,1}\; \cdots\; c'_{F,d}\, \bigr],\quad
+\gamma_F = \bigl[\, c'_{F,d+1}\; \cdots\; c'_{F,2d}\, \bigr],
+\tag{10}
+$$
+
+each in $\mathbb{R}^{1 \times d}$. Nothing arithmetic happens here: $\mathrm{chunk}_2$ is a pure reindexing that declares the first $d$ columns of $c'_F$ to be the shift and the next $d$ to be the scale.
+
+Next, apply the two signals $(\beta_F,\ \gamma_F)$ to $\mathrm{LN}(X'')$ and right-multiply by a last learned matrix that widens each token from $d$ to the flattened size of one output patch with $2C$ channels
+
+$$
+Y = \mathrm{modulate}\bigl(\mathrm{LN}(X'');\, \gamma_F, \beta_F\bigr)\, W_F + \mathbf{1}_T\, b_F,
+\qquad
+W_F \in \mathbb{R}^{d \times p^2 \cdot 2C},\;
+Y \in \mathbb{R}^{T \times p^2 \cdot 2C}.
+\tag{11}
+$$
+
+ $W_{\text{mod}}^F, b_{\text{mod}}^F, W_F, b_F$ all start at $0$, so the model's initial output is exactly the zero tensor. The first gradient steps move the prediction smoothly away from $0$ rather than from arbitrary noise.
+
+**Toy example** (Let $d = 4$, $2d = 8$ and $p^2 \cdot 2C = 8$; weights are the seed-1 demo weights, not zero-init). First, produces the length-$8$ row
+
+$$
+c'_F = \bigl[\, 0.331\;\; -0.871\;\; -0.077\;\; -1.524\;\mid\; -0.127\;\; -0.401\;\; 0.561\;\; -0.001\, \bigr] \in \mathbb{R}^{1\times 8}.
+$$
+
+Secondly, reads the first four columns as $\beta_F$ and the next four as $\gamma_F$ (the vertical bar above marks where $\mathrm{chunk}_2$ cuts):
+
+$$
+\beta_F = \begin{bmatrix} 0.331 & -0.871 & -0.077 & -1.524 \end{bmatrix},
+\qquad
+\gamma_F = \begin{bmatrix} -0.127 & -0.401 & 0.561 & -0.001 \end{bmatrix}
+$$
+
+$$
+\mathrm{modulate}\bigl(\mathrm{LN}(X'');\, \gamma_F, \beta_F\bigr) =
+LN(X^{''}) \odot \bigl(\mathbf{1}_T(\mathbf{1}_{1\times d} + \gamma_F)\bigr) + \mathbf{1}_T\,\beta_F = \begin{bmatrix}
+1.011 & -1.752 & 1.563 & -1.883 \\
+1.328 & -1.766 & 0.899 & -1.799 \\
+1.311 & -1.674 & 1.152 & -2.094 \\
+1.438 & -1.689 & 0.797 & -1.986
+\end{bmatrix}.
+$$
+
+Check entry $(1,1)$ by hand, all the way from the block output. 
+Row 1 of $X^{''}_{1} = [0.853, -1.312, 1.115, -0.242]$
+Mean of row 1 $\mu_{x^{''}_{1}} = 0.104$. 
+Standard Deviation of row 1 $\sigma_{x^{''}_{1}} = 0.963$
+Standardised first entry is $(0.853 - 0.104)/0.963 = 0.779$
+
+Modulate: $LN(X^{''}_{11}) \cdot (1 + \gamma_{F}[1]) + \beta_{F}[1] = 0.779 \times (1 - 0.127) + 0.331 = 0.680 + 0.331 = 1.011$.
+
+Multiplying by the weights matrices in (11) yields
+
+
+$$
+Y = \begin{bmatrix}
+2.652 & 0.210 & 1.058 & -1.024 & -1.466 & -0.014 & 0.057 & 1.578 \\
+2.591 & -0.287 & 1.271 & -1.138 & -1.012 & -0.047 & 0.285 & 1.792 \\
+2.466 & -0.156 & 1.151 & -1.274 & -1.185 & -0.041 & 0.230 & 1.779 \\
+2.454 & -0.405 & 1.266 & -1.286 & -0.931 & -0.067 & 0.348 & 1.866
+\end{bmatrix} \in \mathbb{R}^{4 \times 8}.
+$$
+## Unpatchify: Back to latent shape
+
+Row $i$ of $Y$ holds the contents of output patch $i$: the first $p^2 C$ entries belong to the $\varepsilon$-prediction, the last $p^2 C$ to the $v$-prediction. Unpatchify reassembles the patches into the spatial grid:
+
+$$
+\mathrm{unpatchify} : \mathbb{R}^{T \times p^2 \cdot 2C} \to \mathbb{R}^{2C \times I \times I},
+\qquad
+\mathrm{unpatchify}(Y) = \bigl(\varepsilon_\theta,\; v\bigr),
+\tag{12}
+$$
+
+with $\varepsilon_\theta, v \in \mathbb{R}^{C \times I \times I}$. Like patchify, this is a permutation of entries, there is no arithmetic.
+
+**Toy example** (from the $4 \times 8$ matrix above; columns 1–4 of each row form an $\varepsilon$ patch, columns 5–8 a $v$ patch):
+
+$$
+\varepsilon_\theta = \begin{bmatrix}
+2.652 & 0.210 & 2.591 & -0.287 \\
+1.058 & -1.024 & 1.271 & -1.138 \\
+2.466 & -0.156 & 2.454 & -0.405 \\
+1.151 & -1.274 & 1.266 & -1.286
+\end{bmatrix},
+\qquad
+v = \begin{bmatrix}
+-1.466 & -0.014 & -1.012 & -0.047 \\
+0.057 & 1.578 & 0.285 & 1.792 \\
+-1.185 & -0.041 & -0.931 & -0.067 \\
+0.230 & 1.779 & 0.348 & 1.866
+\end{bmatrix} \in \mathbb{R}^{4\times4}.
+$$
+
+What the two outputs mean: $\varepsilon_\theta$ is the model's estimate of the **total accumulated noise** separating $\mathbf{x}_t$ from $\mathbf{x}_0$. This is not the last step's increment.
+
+> **A note on this walkthrough's input.** Our toy examples fed a *clean* ramp latent $x_0$ (with $t = 2, y = 1$) purely so the numbers stay readable. In actual training the input is always a *noised* latent. 
+
+# Sampling: from pure noise to a new image
+
+Training gave us a network that takes a noised latent and predicts the noise in it. That's one capability. To actually generate an image, we use that capability $T_{\max}$ times, walking from pure noise all the way back to a clean latent, and then decode to pixels.
+
+The forward process we trained on went $x_0 \to x_1 \to \dots \to x_{T_{\max}}$: a clean latent gradually corrupted into Gaussian noise. Sampling runs that backwards. Start with $x_{T_{\max}} \sim \mathcal{N}(0, I)$, which is just Gaussian noise of the right shape. For $t = T_{\max}, T_{\max}-1, \dots, 1$, use the model to turn $x_t$ into $x_{t-1}$. When we reach $x_0$ we're done.
+
+Each reverse step is one Gaussian draw. At step $t$, we're going to draw $x_{t-1}$ from a Gaussian $\mathcal{N}(\mu_\theta, \Sigma_\theta)$ whose parameters depend on $x_t$ and the model. The two outputs of DiT give us those parameters: $\varepsilon_\theta$ feeds into $\mu_\theta$, and $v$ feeds into $\Sigma_\theta$. So this whole section is about computing $\mu_\theta$ and $\Sigma_\theta$ from one DiT forward pass, then sampling one $x_{t-1}$ from them.
+
+## From $v$ to a variance
+
+Start with the variance, since it's the simpler head.
+
+Why does DiT predict a $v$ and then compute $\Sigma_\theta$ from it, instead of just outputting $\Sigma_\theta$ directly? Two reasons.
+
+First, variances must be positive. Making a network output a strictly positive number requires an awkward final activation (exp or softplus), and the gradients get unstable because $\Sigma$ ranges over orders of magnitude depending on $t$.
+
+Second, there's a known good range for $\Sigma_\theta$ at each $t$. Two analytic values bracket it. $\tilde\beta_t$ (the posterior variance when the clean $x_0$ is known) is a natural lower bound: knowing more about the data can only shrink uncertainty, not add to it. $\beta_t$ (the forward-step variance) is a natural upper bound: it's the reverse variance you'd get if the data were $\mathcal{N}(0, I)$, the most spread-out Gaussian possible. Any real data distribution sits between the two. (See the appendix for the derivations.) So instead of asking the network for a raw variance, we ask it to pick a position on that known interval.
+
+The picking happens in log space, because variances multiply and log-space makes the interpolation geometric:
+
+$$
+\log \Sigma_\theta = \mathrm{frac} \cdot \log \beta_t + (1 - \mathrm{frac}) \cdot \log \tilde\beta_t,
+\qquad
+\mathrm{frac} = \frac{v + 1}{2},
+\tag{13}
+$$
+
+elementwise on the $C \times I \times I$ tensor. The map $v \mapsto \mathrm{frac}$ takes $[-1, 1]$ to $[0, 1]$. At $v = -1$ we have $\mathrm{frac} = 0$ and $\log \Sigma_\theta = \log \tilde\beta_t$, pinning to the lower bound. At $v = +1$ we have $\mathrm{frac} = 1$ and $\log \Sigma_\theta = \log \beta_t$, pinning to the upper bound. So $v$ is not predicting a variance, it's predicting a dial position between two known anchors.
+
+**Toy example.** Use our toy schedule $\beta = (0.1, 0.2, 0.3, 0.4)$ at $t = 2$. From the schedule, $\log \beta_2 = \log 0.2 = -1.609$ and $\log \tilde\beta_2 = \log 0.071 = -2.639$. Take entry $(1,1)$ of the $v$ matrix from unpatchify: $v_{11} = -1.466$.
+
+Step 1, compute frac:
+
+$$
+\mathrm{frac}_{11} = \frac{v_{11} + 1}{2} = \frac{-1.466 + 1}{2} = \frac{-0.466}{2} = -0.233.
+$$
+
+Step 2, interpolate:
+
+$$
+\log[\Sigma_\theta]_{11} = -0.233 \times (-1.609) + (1 - (-0.233)) \times (-2.639) = 0.375 - 3.254 = -2.879.
+$$
+
+Step 3, standard deviation:
+
+$$
+[\Sigma_\theta^{1/2}]_{11} = e^{-2.879/2} = e^{-1.440} = 0.237.
+$$
+
+That 0.237 is the per-entry noise scale for the reverse step at this position. Notice $v_{11} = -1.466$ went below $-1$, so $\mathrm{frac}$ went past 0 and the result sits even lower than $\tilde\beta_2$. This is an untrained toy model extrapolating past the lower bound. A trained model would keep $v$ in range.
+
+## From $\varepsilon_\theta$ to the mean
+
+Now the mean $\mu_\theta$. This is where we put the expected position of $x_{t-1}$.
+
+Here's the idea. If we somehow knew the clean latent $x_0$, there's a standard DDPM formula for the mean of the reverse step: a specific weighted average of $x_0$ and $x_t$ (the "true posterior mean"). We don't know $x_0$. But we do know $\varepsilon_\theta$, which is the model's estimate of the total noise in $x_t$. Subtract that noise from $x_t$ (with the right scaling) and we get $\hat x_0$, the model's estimate of the clean latent. Then feed $\hat x_0$ into the posterior formula as if it were the real $x_0$.
+
+So it's not "predict the mean directly" or "predict the clean image directly". It's "predict the noise, invert to estimate the clean image, then apply a fixed formula". We trained the model to do the noise regression. The clean-image estimate is a free byproduct, and the mean is a fixed arithmetic combination of that estimate and the current $x_t$.
+
+Step 1, invert the forward process. At step $t$, the forward mix was $x_t = \sqrt{\bar\alpha_t}\, x_0 + \sqrt{1 - \bar\alpha_t}\, \varepsilon$. Solve for $x_0$, using $\varepsilon_\theta$ in place of the true $\varepsilon$:
+
+$$
+\hat x_0 = \frac{x_t - \sqrt{1 - \bar\alpha_t}\, \varepsilon_\theta}{\sqrt{\bar\alpha_t}} \in \mathbb{R}^{C \times I \times I},
+\tag{14}
+$$
+
+elementwise.
+
+Step 2, posterior mean. Two schedule scalars do the mixing:
+
+$$
+\mu_\theta = \mathrm{coef1}_t \cdot \hat x_0 + \mathrm{coef2}_t \cdot x_t \in \mathbb{R}^{C \times I \times I},
+\tag{15}
+$$
+
+where $\mathrm{coef1}_t = \beta_t \sqrt{\bar\alpha_{t-1}} / (1 - \bar\alpha_t)$ and $\mathrm{coef2}_t = (1 - \bar\alpha_{t-1})\sqrt{\alpha_t} / (1 - \bar\alpha_t)$. Both are fixed by the noise schedule, not learned. At $t = 2$ in our toy schedule, $\mathrm{coef1}_2 = 0.678$ and $\mathrm{coef2}_2 = 0.319$.
+
+**Toy example at $t = 2$.** Suppose at entry $(1,1)$ the current latent is $[x_t]_{11} = -0.466$ (this is what our toy $x_0$ at this entry would turn into after 2 forward noising steps with a specific random seed), and the model's noise estimate is $[\varepsilon_\theta]_{11} = 2.589$. Schedule constants: $\sqrt{\bar\alpha_2} = 0.849$, $\sqrt{1 - \bar\alpha_2} = 0.529$.
+
+Step 1, clean-image estimate:
+
+$$
+[\hat x_0]_{11} = \frac{-0.466 - 0.529 \times 2.589}{0.849} = \frac{-0.466 - 1.370}{0.849} = \frac{-1.836}{0.849} = -2.163.
+$$
+
+Step 2, posterior mean:
+
+$$
+[\mu_\theta]_{11} = 0.678 \times (-2.163) + 0.319 \times (-0.466) = -1.467 - 0.149 = -1.616.
+$$
+
+So on average, the reverse step at this entry will land $[x_1]_{11}$ near $-1.616$. The scatter around that mean is set by $\Sigma_\theta$ from the previous subsection.
+
+## Take the step
+
+Now we have both $\mu_\theta$ and $\Sigma_\theta^{1/2}$. Drawing $x_{t-1}$ from $\mathcal{N}(\mu_\theta, \Sigma_\theta)$ is the standard reparametrisation trick: draw $z \sim \mathcal{N}(0, I)$ of the same shape as the latent, then
+
+$$
+x_{t-1} = \mu_\theta + \Sigma_\theta^{1/2} \odot z,
+\qquad
+\Sigma_\theta^{1/2} = \exp\bigl(\tfrac{1}{2} \log \Sigma_\theta\bigr),
+\tag{16}
+$$
+
+where $\odot$ is Hadamard (elementwise product). The "matrix square root" is just the per-entry standard deviation, because $\Sigma_\theta$ is diagonal.
+
+**Exception at $t = 1$.** The final step doesn't add any noise. We want the final output $x_0$ to be the best guess, not a noisy draw around it. So at $t = 1$ set $x_0 = \mu_\theta$ and skip the $z$ draw entirely.
+
+**Toy continuation.** Say we draw $z \sim \mathcal{N}(0, I)$ and $z_{11}$ comes out to $-0.077$. With $[\mu_\theta]_{11} = -1.616$ and $[\Sigma_\theta^{1/2}]_{11} = 0.237$ from the two subsections above,
+
+$$
+[x_1]_{11} = -1.616 + 0.237 \times (-0.077) = -1.616 - 0.018 = -1.634.
+$$
+
+Every entry of $x_1$ is computed this way with its own $\mu, \sigma, z$. Feed $x_1$ back into the network, get $x_0$, and the reverse walk is complete.
+
+## Classifier-free guidance
+
+Everything above gives us conditional samples: images plausible given $y$. But "plausible given golden retriever" is weaker than "unmistakably golden retriever". The conditional distribution contains a lot of ambiguous dogs. To get sharper, more class-identifiable samples we need to amplify how much the class label pulls on the generation. This trick is called classifier-free guidance.
+
+The idea is to use two noise predictions per step instead of one. Call the model twice on the same $x_t$.
+
+- With class $y$ we get $\varepsilon_\theta(x_t, y)$. This includes the class information.
+- With the null class $\varnothing$ we get $\varepsilon_\theta(x_t, \varnothing)$. This has no class information.
+
+The difference $\varepsilon_\theta(x_t, y) - \varepsilon_\theta(x_t, \varnothing)$ is the direction in noise-prediction space that carries the class signal. The trick is to walk further along it than the model natively would:
+
+$$
+\hat\varepsilon(x_t, y) = \varepsilon_\theta(x_t, \varnothing) + s \cdot \bigl(\varepsilon_\theta(x_t, y) - \varepsilon_\theta(x_t, \varnothing)\bigr),
+\qquad s \ge 1,
+\tag{17}
+$$
+
+elementwise on the $C \times I \times I$ tensor. At $s = 1$ the terms rearrange into exactly $\varepsilon_\theta(x_t, y)$, which is plain conditional sampling. At $s > 1$ we overshoot past the conditional prediction, in the direction of "more $y$ than the model natively suggests". Then we use $\hat\varepsilon$ in place of $\varepsilon_\theta$ when computing $\mu_\theta$ (equations 14 and 15), and sample as before.
+
+**One-entry hand trace.** Suppose at some latent entry $\varepsilon_\theta(x_t, y) = 2.0$ and $\varepsilon_\theta(x_t, \varnothing) = 1.4$. The class direction is $2.0 - 1.4 = 0.6$. Three values of $s$:
+
+$$
+s = 1: \; \hat\varepsilon = 1.4 + 1 \times 0.6 = 2.0 \quad \text{(same as plain conditional)}.
+$$
+
+$$
+s = 1.5: \; \hat\varepsilon = 1.4 + 1.5 \times 0.6 = 2.3 \quad \text{(paper's FID-optimal setting)}.
+$$
+
+$$
+s = 4: \; \hat\varepsilon = 1.4 + 4 \times 0.6 = 3.8 \quad \text{(very aggressive)}.
+$$
+
+Larger $s$ pushes further past the plain conditional value. $s = 1.5$ is a modest half-step overshoot. $s = 4$ is three full steps past, which oversaturates class identity and collapses diversity.
+
+**Cost.** Every reverse step now needs TWO forward passes through DiT, one with $y$ and one with $\varnothing$. In practice we batch them together, doubling the batch size instead of doubling the number of calls, so the cost is one doubled forward pass per step. Note that only $\varepsilon$ is guided. The variance $v$ is taken from the conditional pass alone, since there's no principled way to "guide" a variance.
+
+Where does $\varnothing$ come from? Recall the class embedding table has one extra row for the null class. Label dropout during training (with probability $0.1$) is what taught the model to produce a sensible $\varepsilon_\theta(x_t, \varnothing)$ when that null row is selected.
+
+## Decode
+
+After $T_{\max}$ reverse steps we have a generated latent $\hat x_0 \in \mathbb{R}^{4 \times 32 \times 32}$. Two final things.
+
+First, undo the VAE encoder's scale. The frozen VAE encoder multiplies its output by a constant $\approx 0.18215$ to keep latent magnitudes small during diffusion training. Before decoding, divide that constant back out:
+
+$$
+\hat x_0^{\text{raw}} = \hat x_0 / 0.18215 \in \mathbb{R}^{4 \times 32 \times 32}.
+$$
+
+Second, decode to pixels:
+
+$$
+\text{image} = D\bigl(\hat x_0^{\text{raw}}\bigr) \in \mathbb{R}^{3 \times 256 \times 256},
+$$
+
+one forward pass through the frozen VAE decoder $D$. Compared to the hundreds of guided DiT forward passes we just ran, this final decode is negligible.
+
+## The complete generation recipe
+
+Inputs: a class label $y$ and a random seed.
+
+1. Draw $x_{T_{\max}} \sim \mathcal{N}(0, I) \in \mathbb{R}^{C \times I \times I}$.
+
+2. For $t = T_{\max}, T_{\max} - 1, \dots, 1$:
+
+   a. One doubled DiT forward pass gives $\varepsilon_\theta(x_t, y)$, $v(x_t, y)$, and $\varepsilon_\theta(x_t, \varnothing)$.
+
+   b. Guidance (equation 17): $\hat\varepsilon = \varepsilon_\theta(x_t, \varnothing) + s \cdot (\varepsilon_\theta(x_t, y) - \varepsilon_\theta(x_t, \varnothing))$.
+
+   c. Variance (equation 13): compute $\mathrm{frac} = (v + 1)/2$ and $\log \Sigma_\theta = \mathrm{frac} \cdot \log \beta_t + (1 - \mathrm{frac}) \cdot \log \tilde\beta_t$.
+
+   d. Mean (equations 14 and 15): compute $\hat x_0 = (x_t - \sqrt{1 - \bar\alpha_t}\,\hat\varepsilon) / \sqrt{\bar\alpha_t}$, then $\mu_\theta = \mathrm{coef1}_t \cdot \hat x_0 + \mathrm{coef2}_t \cdot x_t$.
+
+   e. Step (equation 16): if $t > 1$, draw $z \sim \mathcal{N}(0, I)$ and set $x_{t-1} = \mu_\theta + \exp(\tfrac{1}{2} \log \Sigma_\theta) \odot z$. If $t = 1$, set $x_0 = \mu_\theta$ (no noise at the final step).
+
+3. Divide by $0.18215$.
+
+4. Decode through the VAE.
+
+That's the whole sampling procedure.
+
+# The full forward pass, dimension by dimension
+
+One pass of $\mathrm{DiT}(x_t, t, y)$, for the real DiT-XL/2 at $256^2$ and the toy model:
+
+| #   | Operation                                                     | Real shape                                  | Toy shape               |
+| --- | ------------------------------------------------------------- | ------------------------------------------- | ----------------------- |
+| 0   | image (train time only, via frozen VAE)                       | $3\times256\times256 \to 4\times32\times32$ | —                       |
+| 1   | input latent $x_t$                                            | $4\times32\times32$                         | $1\times4\times4$       |
+| 2   | patchify                                                      | $256 \times 16$                             | $4\times4$              |
+| 3   | $\cdot\,W_E + \mathbf{1}_T b_E$, $+\,E_{\text{pos}}$          | $256 \times 1152$                           | $4\times4$              |
+| 4   | $t \to f(t) \to t_{\text{emb}}$                               | $1\times256 \to 1\times1152$                | $1\times8 \to 1\times4$ |
+| 5   | $y \to y_{\text{emb}}$; $c = t_{\text{emb}} + y_{\text{emb}}$ | $1\times1152$                               | $1\times4$              |
+| 6   | $N_{\text{blocks}}$ DiT blocks, each $(X, c) \mapsto X$       | $28$ blocks, $256\times1152$                | $1$ block, $4\times4$   |
+| 7   | final layer                                                   | $256 \times (4\cdot8) = 256\times32$        | $4\times8$              |
+| 8   | unpatchify $\to (\varepsilon_\theta, v)$                      | $8\times32\times32$                         | $2\times4\times4$       |
+
+# Appendix: Where the variance bounds come from
+
+The "From $v$ to a variance" section claimed that $\tilde\beta_t$ and $\beta_t$ bracket the true reverse-step variance. Here's where those bounds come from.
+
+## Lower bound: $\tilde\beta_t$
+
+The thing we're approximating is $q(x_{t-1} \mid x_t)$, the true reverse conditional with $x_0$ marginalised out. Apply the law of total variance by conditioning on $x_0$ and then un-conditioning:
+
+$$
+\mathrm{Var}[x_{t-1} \mid x_t] = \mathbb{E}_{x_0 \mid x_t}\!\bigl[\mathrm{Var}[x_{t-1} \mid x_t, x_0]\bigr] + \mathrm{Var}_{x_0 \mid x_t}\!\bigl[\mathbb{E}[x_{t-1} \mid x_t, x_0]\bigr].
+$$
+
+The inner variance $\mathrm{Var}[x_{t-1} \mid x_t, x_0]$ is $\tilde\beta_t$ at every $x_0$, from the DDPM posterior: $q(x_{t-1} \mid x_t, x_0) = \mathcal{N}(\tilde\mu_t, \tilde\beta_t I)$. So its expectation over $x_0$ averages to $\tilde\beta_t$. The second term is a variance, so it's always $\geq 0$. Therefore
+
+$$
+\mathrm{Var}[x_{t-1} \mid x_t] \geq \tilde\beta_t.
+$$
+
+Intuition. $\tilde\beta_t$ is the variance we'd have if we knew $x_0$ exactly. Not knowing $x_0$ can only add uncertainty on top of that. It's not that the reverse variance might go below $\tilde\beta_t$ for some clever data distribution, it's that information strictly decreases uncertainty, so losing information about $x_0$ never helps.
+
+## Upper bound: $\beta_t$
+
+This one isn't a bound that holds for every data distribution. It's a specific case that marks the upper end. **When the data distribution is $p(x_0) = \mathcal{N}(0, I)$, the exact reverse step has variance $\beta_t$.**
+
+Here's why. Under $p(x_0) = \mathcal{N}(0, I)$, every forward marginal $q(x_t)$ is also $\mathcal{N}(0, I)$: the forward schedule preserves identity covariance when applied to an identity-covariance prior.
+
+Each one-step forward kernel is $q(x_t \mid x_{t-1}) = \mathcal{N}(\sqrt{\alpha_t} x_{t-1}, \beta_t I)$, so the pair $(x_{t-1}, x_t)$ is jointly Gaussian with
+
+$$
+\mathrm{Var}(x_{t-1}) = 1,\qquad \mathrm{Var}(x_t) = 1,\qquad \mathrm{Cov}(x_{t-1}, x_t) = \sqrt{\alpha_t}.
+$$
+
+The standard Gaussian conditioning formula then gives
+
+$$
+\mathrm{Var}[x_{t-1} \mid x_t] = \mathrm{Var}(x_{t-1}) - \frac{\mathrm{Cov}(x_{t-1}, x_t)^2}{\mathrm{Var}(x_t)} = 1 - \alpha_t = \beta_t.
+$$
+
+This is the "data distribution is maximally spread-out inside the Gaussian family" case. Real data has more structure than $\mathcal{N}(0, I)$, and more structure tightens the reverse conditional, so for real data the reverse variance drops below $\beta_t$. Nichol & Dhariwal verified this empirically on ImageNet and used $\beta_t$ as the practical upper end of the interpolation range.
+
+## Why both bounds matter for sampling
+
+The two bounds are extreme assumptions about what we know about the data:
+
+- $\tilde\beta_t$: we know exactly what $x_0$ is (maximum information).
+- $\beta_t$: we know only that $x_0$ is Gaussian with identity covariance (minimum information inside the Gaussian family).
+
+Real data sits between those. At small $t$ (late in sampling, latent nearly clean) the two bounds are nearly equal, and the choice of variance barely matters. At large $t$ (early in sampling, latent nearly pure noise) the two can diverge substantially, and that's where letting the network pick with $v$ pays off. It's not just a "nice to have", it's the reason the hybrid loss gives its biggest gains when sampling with fewer steps: each step covers more range, so getting the per-entry variance right matters more.
