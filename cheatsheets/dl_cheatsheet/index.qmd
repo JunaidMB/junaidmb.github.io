@@ -1,0 +1,205 @@
+---
+title: "Deep Learning Cheatsheet"
+author: "Junaid Butt"
+date: 2026-12-24
+categories: [deep learning, pytorch, distributed training, cheatsheet]
+description: "Quick reference for deep learning fundamentals, PyTorch training tips, debugging symptoms/fixes, and distributed training with DDP + Ring All-Reduce."
+image: "./images/08_ring_table_evolution.png"
+---
+
+## 1. Glossary (key terms)
+
+### Regularisation / generalisation
+| Term | Definition |
+|---|---|
+| Dropout | Randomly deactivate a fraction of neurons on each training forward pass. |
+| Weight Decay | $L_2$ penalty on weight magnitudes added to the loss: $Loss_{total} = Loss_{data} + \frac{\lambda}{2} \sum w^2$. Reduces over-reliance on any single feature. |
+| Early Stopping | Monitor validation loss; halt training when it starts to rise even if train loss is still falling. |
+| Label Smoothing | Soften one-hot targets to combat label noise / over-confidence (mentioned under debugging). |
+
+### Gradient pathologies
+| Term | Definition |
+|---|---|
+| Vanishing Gradient | Gradients become so small that early-layer weights barely update. Fixes: Leaky ReLU / skip connections / batch norm / shallower net. |
+| Exploding Gradient | Gradients grow exponentially → huge updates / NaN loss. Fix: gradient clipping. |
+| Dead ReLU | Neurons stuck outputting 0 because ReLU grad is 0 for negative input. Causes: high LR, bad init, large negative bias. |
+
+### Normalisation (for a 2D `(batch, features)` tensor)
+| Term | Axis | Intuition |
+|---|---|---|
+| Batch Normalisation | Normalises each **feature across the batch** (down a column). | Stabilises activations layer-to-layer; depends on batch stats. |
+| Layer Normalisation | Normalises each **observation across its features** (across a row). | Batch-independent; standard in transformers/RNNs. |
+
+### Architectural
+| Term | Definition |
+|---|---|
+| Skip Connection | $y = f(x) + x$. Lets gradients bypass intermediate layers; mitigates vanishing gradients. |
+
+### Optimisation
+| Term | Definition |
+|---|---|
+| Learning Rate | Scalar that multiplies the gradient step. Too high → loss diverges / NaN; too low → slow or stuck in local minima. |
+| LR Scheduling | Decrease LR as a function of observed minibatches (step / cosine / warmup). |
+| Gradient Clipping | Cap gradient norm/value to prevent exploding gradients. |
+
+---
+
+## 2. Training Deep Networks — Practical Tips
+
+### General practice
+- Run several restarts at different random initialisations; pick the best on validation. **Init magnitudes matter** — consider Xavier (sigmoid/tanh) or Kaiming/He (ReLU family).
+- Shuffle training examples before each pass (via `DataLoader(shuffle=True)`).
+- Avoid in-place ops — they can corrupt gradient history.
+- Use `model.eval()` + `with torch.no_grad():` for validation / inference.
+- Keep both tensors **and** the model on the same device.
+- Use `register_buffer` [corrected from source: originally said "register bugger"] for tensors that are part of model state but **don't require gradients**.
+- `DataLoader`: set `num_workers` ≈ number of CPU cores; `pin_memory=True` for faster host→GPU transfer.
+
+### Fixes by problem
+| Problem | Remedy |
+|---|---|
+| Exploding gradients | Gradient clipping. |
+| Vanishing gradients | Batch norm; make the network shallower; skip connections. |
+| Dead ReLUs | Lower LR; Leaky ReLU / ELU / GELU; Kaiming (He) init; batch norm. |
+
+### Loss function by task
+| Task | PyTorch Loss | Notes |
+|---|---|---|
+| Binary classification | `BCEWithLogitsLoss()` | Takes raw logits; applies sigmoid internally. |
+| Multiclass classification | `CrossEntropyLoss()` | Takes **logits** + **Long** target class indices (not one-hot). Implicitly does softmax + NLL. |
+| Multilabel | `BCEWithLogitsLoss()` | Independent sigmoid per logit — N parallel binary classifiers. |
+| Ranking / similarity | `TripletMarginLoss()` | |
+| Text embedding | `CosineEmbeddingLoss()` | |
+
+### Evaluation metrics by task
+| Task | Metrics |
+|---|---|
+| Binary classification | Accuracy, Precision, Recall, F1, ROC-AUC |
+| Multiclass classification | Multiclass ROC-AUC — **One-vs-Rest** and **One-vs-One** [corrected from source: originally listed "One vs rest" and "One vs all", which are the same thing (OvR ≡ OvA); the two standard variants are OvR and OvO]; per-class F1 averaged |
+| Regression | MAE, MSE, RMSE |
+
+### Imbalanced classes
+- Use **class weights** in the loss (weight observations, especially minority class, without resampling).
+- Tune the classification **threshold** post-training.
+- **Never** rebalance the test set.
+- Prefer F1 / PR-AUC over raw accuracy.
+
+### ML debugging framework (order of operations)
+1. **Clarify metrics** — what exactly is being measured; which users/subgroups are affected.
+2. **Check data integrity** — schema changes, nulls, missing values.
+3. **Check baselines** — compare against a trivial/known-good baseline.
+4. **Examine the model** — validation curves; over/underfitting diagnostics.
+
+---
+
+## 3. ML Debugging — Issues, Symptoms, Fixes
+
+> Stage legend: **Data** = pre-training data pipeline · **Train** = model/optim during training · **Eval** = validation/test · **Prod** = deployment/serving.
+
+| Symptom | Likely cause(s) | Fix(es) | Stage |
+|---|---|---|---|
+| Code runs, but tensor shapes broadcast wrong (silent math errors). | Unintended broadcasting / shape mismatch. | Add explicit shape `assert`s through forward pass; unit-test custom transforms. | Train |
+| Test predictions wildly off. | Scaler fit on test data (or combined set) instead of training set. | Fit scaler on train only; call `.transform()` (never `.fit_transform()`) on test/prod. | Data |
+| Validation metrics abysmal / zero. | Train/test split on sorted data grouped classes together. | Shuffle before splitting; use stratified splits. | Data |
+| Model behaves like random chance. | Features / labels misaligned after a merge or array op. | Assert index alignment before dropping indices; strict joins on unique IDs. | Data |
+| Same code, different results every run. | No random seeds / non-deterministic kernels. | Seed numpy / random / torch; `torch.backends.cudnn.deterministic = True`. | Train |
+| Great on train/val, dies in production. | Data leakage — features contain target info not available at inference. | Feature audit; strict temporal splits for time series; drop post-target features. | Data |
+| Prod metrics much worse than val. | Train–serve skew: feature code diverges between train and prod. | Unify feature-engineering codebase; log prod features + compare distributions. | Prod |
+| Performance gradually decays over weeks/months. | Data / concept drift. | Monitor input distributions; automated retraining on recent data. | Prod |
+| High overall accuracy, bad minority-class recall/precision. | Class imbalance. | Use F1 / PR-AUC; stratified sampling; class-weighted loss; SMOTE / undersampling. | Data |
+| Model performance plateaus at a ceiling. | Label noise / bad annotations. | Audit a random sample; multi-annotator consensus; label smoothing. | Data |
+| Regression model produces wild spikes. | Outlier sensitivity — extremes dominate the weights. | Robust scaling (median/quantiles); clip / Winsorize; Huber loss instead of MSE. | Data |
+| Train loss high **and** val loss high. | Underfitting — insufficient capacity or features. | More layers/params; train longer; reduce regularisation; add informative features. | Train |
+| Train loss ≈ 0 but val loss stalls / rises. | Overfitting — memorisation. | Dropout, L1/L2, weight decay; early stopping; more data; data augmentation. | Train |
+| Loss → NaN, oscillates, or barely decreases. | Optimisation instability. | Gradient clipping; LR schedule + warmup; check init; add batch norm. | Train |
+| Model converges but outputs don't make business sense. | Loss function mismatch. | Pick loss per task (CE for classification, MSE/MAE for regression, weighted for imbalanced). | Train |
+| Many neurons output zero; capacity shrinks; learning stalls. | Dead ReLUs (often from high LR). | Lower LR; Leaky ReLU / ELU / GELU; He init. | Train |
+| Fine-tuning tanks performance on old tasks. | Catastrophic forgetting. | Freeze early layers; much lower LR; replay a sample of old data. | Train |
+| Val accuracy great, business KPI drops. | Metric / business mismatch — optimising a vanity metric. | Re-define objective; add custom metrics mirroring the KPI. | Eval |
+| Inference too slow for SLA. | Unoptimised runtime / model. | Quantization (FP32→INT8); pruning; export to ONNX/TensorRT; batch inference; caching. | Prod |
+| OOM during eval or long prod runs. | Autograd graph retained; losses accumulating with grad. | `with torch.no_grad():` around eval; `.detach()` / `.item()` when logging losses. | Eval / Prod |
+| GPU util 10–20%; training agonisingly slow. | Data-loading bottleneck. | `num_workers > 0`; move heavy augs off critical path or pre-process to efficient formats (TFRecords, WebDataset). | Train |
+| Recommender amplifies its own biases over time. | Feedback loop — model's predictions feed future training data. | Explore/exploit (bandits); inject small % random recs for unbiased ground truth. | Prod |
+| "Works on my machine", crashes in deploy. | Environment mismatch (library versions). | Containerise with Docker; pin deps in `requirements.txt` / `poetry.lock`. | Prod |
+
+*(CSV cross-checked — contains the same 24 rows as the markdown; no additional entries.)*
+
+---
+
+## 4. Distributed Training (DDP)
+
+On a single GPU, the training loop is simple. Model receives a batch of data & performs a forward pass to obtain predictions, the loss is computed between the predictions & targets. A backwards pass computes model parameter gradients. The optimiser uses these gradients to update the model parameters. On multiple GPUs, DDP launches a process that creates model Optimiser replicas onto each device.
+
+The input batch is taken from the Dataloader and a **DistributedSampler** partitions the data and gives it to each model on the different devices. Each model on device receives a different input (partitioned data) **locally**, runs forward & backwards pass.
+
+Next, DDP performs synchronisation - gradients from all the replicas are aggregated. After synchronization, each model replica will have the **same gradients**. Then, we run the optimiser step to update model parameters to the **same values**. This is one DDP training step.
+
+![Single GPU training loop versus DDP across four GPUs](images/01_single_vs_multi_gpu.png)
+
+### Data Distributed Parallel Algorithm
+
+The goal is to take a large dataset, **partition** it across $N$ GPUs, and ensure every GPU's model is perfectly synchronised.
+
+**Process:**
+
+1. **Model Replication:** The model is copied from the main rank (GPU 0) to all other GPUs at the start to ensure identical initial weights.
+
+   ![Model broadcast from Rank 0 to every other GPU](images/02_model_replication.png)
+
+2. **Data Sharing:** The `DistributedSampler` ensures each GPU sees a different, non-overlapping subset of the data.
+
+   ![DistributedSampler splitting the global batch into disjoint shards](images/03_data_distribution.png)
+
+3. **Local Forward/Backward Pass:** Each GPU calculates its own forward pass and its own gradients based on its specific subset of data.
+
+   ![Each GPU independently produces its own local gradient vector](images/04_local_forward_backward.png)
+
+4. **Ring All-Reduce:** Before updating weights, the GPUs communicate. They sum up all their gradients across the ring and divide by the number of GPUs to get a global average gradient. *(See the Ring All-Reduce section below for the detailed step-by-step diagrams.)*
+5. **Update Parameters:** Now that all GPUs have the identical average gradient, the parameters are updated—yielding parameters that remain identical across all GPUs.
+
+   ![Every GPU applies the same averaged gradient, keeping weights identical](images/07_parameter_update.png)
+
+### Ring All-Reduce
+
+If we have $N$ GPUs, each with its own local gradient vector, the goal of All-Reduce is for every GPU to have the **sum of all gradients from all GPUs**. Each GPU has its own version of a gradient vector ($G_1, \ldots, G_N$). Each $G_i$ is sliced into $N$ chunks ($C_1, \ldots, C_N$). These chunks move around the GPUs in a ring.
+
+#### Phase 1: Scatter-Reduce ($N-1$ steps)
+
+1. **GPU $i$** sends a chunk to **GPU $i+1$**. The receiving GPU adds the incoming chunk to its own local chunk of the same index.
+2. This process continues around the ring. For a specific chunk, after it has passed through $N-1$ nodes, the final GPU in that chain holds the complete sum for that specific chunk.
+3. After **$N-1$ steps**, every GPU holds the finalized global sum for exactly one chunk of the total gradient vector.
+
+![Ring scatter-reduce: chunks move clockwise and accumulate at each node](images/05_ring_scatter_reduce.png)
+
+#### Phase 2: All-Gather ($N-1$ steps)
+
+4. The GPU holding the finalized sum for a chunk sends it to the next GPU in the ring.
+5. The receiving GPU replaces its local incomplete chunk with this finalized sum and passes it along.
+6. After another **$N-1$ steps**, every GPU has received the completed sums for all $N$ chunks.
+
+![Ring all-gather: finalised chunks propagate until every GPU holds the full vector](images/06_ring_all_gather.png)
+
+The chunks are then restacked, and every GPU has an identical, **complete** gradient vector.
+
+#### Worked example — N=4 GPUs, chunk-by-chunk evolution
+
+The table below traces the state of every chunk at every GPU across all $2(N-1) = 6$ steps. A cell's contents list which GPU contributions have been accumulated so far (e.g. `013` = sum of GPUs 0, 1, 3); **Σ ✓** marks a complete sum. The amber border highlights the one cell on each GPU that was just updated in that step.
+
+![Ring all-reduce table evolution across 7 snapshots: scatter-reduce accumulates partial sums; all-gather overwrites with finalised ones](images/08_ring_table_evolution.png)
+
+Key observations:
+
+- Read the grid vertically. After every step, it gives its chunk to the next GPU. So if GPU 1 has 01 (chunk 0 + chunk 1) then at the next step it will pass this sum to GPU 2.
+- Every step touches **exactly one cell per GPU** — never the whole row — which is why per-GPU traffic scales as $2 \cdot \frac{N-1}{N} \cdot P$, not $2(N-1) \cdot P$.
+- After step 3 (scatter-reduce complete), the four finalised chunks are "scattered" — one per GPU, on the diagonal running GPU 3→0→1→2 for chunks C1→C2→C3→C4.
+- All-gather doesn't recompute anything: step 4–6 just **overwrite** stale copies with those finalised sums as they propagate once more around the ring.
+
+---
+
+**Key Efficiency Data:**
+
+* **Communication Steps:** The entire process (Scatter-Reduce + All-Gather) takes exactly **$2(N-1)$ steps**.
+* **Data Volume:** The amount of data each GPU sends is:
+$$\text{Data Sent} = 2 \times\frac{N-1}{N} \times P$$
+	where $P$ is the total parameter size. For a large number of GPUs ($N$), this value converges to $\approx 2P$
+* **Bandwidth Optimization:** All GPUs are sending and receiving different chunks at the exact same time, maximizing the use of the network interconnect.
