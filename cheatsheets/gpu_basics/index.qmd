@@ -441,9 +441,9 @@ $acc_1 = p_1^{(0)} + p_1^{(1)}$, $acc_2 = p_2^{(0)} + p_2^{(1)}$, $acc_3 = p_3^{
 $acc_4 = p_4^{(0)} + p_4^{(1)}$
 
 In global memory we now have
-$$C_{11} = \begin{bmatrix} C_{11} = acc_1 & C_{12} = acc_2 \\ C_{21} = acc_3 & C_{22} = acc_4 \end{bmatrix}$$
+$$C_{11} = \begin{bmatrix} c_{11} = acc_1 & c_{12} = acc_2 \\ c_{21} = acc_3 & c_{22} = acc_4 \end{bmatrix}$$
 
-Next, advance to next tile $C_{12} = \begin{bmatrix} C_{13} & C_{14} \\ C_{23} & C_{24} \end{bmatrix}$
+Next, advance to next tile $C_{12} = \begin{bmatrix} c_{13} & c_{14} \\ c_{23} & c_{24} \end{bmatrix}$
 
 This depends on tiles
 $$C_{12} = A_{11} B_{12} + A_{12} B_{22}$$
