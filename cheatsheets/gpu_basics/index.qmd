@@ -1,0 +1,458 @@
+---
+title: "GPU Basics"
+author: "Junaid Butt"
+date: 2026-12-26
+categories: [gpu, hardware, deep learning, distributed training, cheatsheet]
+description: "Quick reference for GPU internals — SMs, warps, memory hierarchy, HBM/SRAM, PCIe/NVLink interconnects, tiling and matmuls, with a focus on the H100."
+image: "./images/dgm_10_h100_anatomy.png"
+---
+
+# Overview of GPU
+
+GPUs are best utilised when we require thousands of workers performing independent work.
+
+In a motherboard, we have a CPU alongside a GPU card (we use an H100 as our reference GPU throughout). The CPU and its system RAM are the **host**; the GPU card is the **device**.
+
+![CPU ↔ GPU system: host (CPU + system RAM) connected to the GPU card over PCIe 5.0 ×16; the GPU die has its own HBM3 memory running at ~3.35 TB/s](images/dgm_01_cpu_gpu_system.png)
+
+The GPU is a separate card on the motherboard. It has its own chip full of Streaming Multiprocessors (SMs) and its own memory called High Bandwidth Memory (HBM).
+
+CPU & GPU communicate via **PCI Express (PCIe)** — thin lanes of copper running across the board. On an H100 we use PCIe 5.0 in its ×16 configuration (16 lanes), which moves data at roughly $64 \text{ GB/s}$. If we have tensors in CPU RAM, they first must be copied via PCIe into GPU HBM. PCIe is the slowest link on the board.
+
+A CPU also sends the GPU small instructions to run a particular **kernel**. Once the kernel is running on the GPU, the SMs read & write HBM directly over thousands of short wires at around $3.35 \text{ TB/s}$ — so we want to copy data into the GPU once and keep it there. The full anatomy of what sits on that GPU die — SMs, L2, HBM, and the per-SM memory hierarchy — is drawn in detail in the next section.
+
+# GPU: Computational Hierarchy
+
+Conceptually, when a GPU needs to make computations, we divide the data across the following levels:
+
+1. **Thread**: One worker handling one element of data
+2. **Warp**: A row of $32$ concurrent threads
+3. **Block**: One or more warps stacked together. Typical sizes are $256$ threads ($8$ warps × $32$) up to the hardware maximum of $1024$ threads per block. The whole block runs on $1$ Streaming Multiprocessor (SM).
+4. **Grid**: Any number of blocks. A grid is launched by a single kernel call; sizes are typically in the hundreds or thousands of blocks.
+
+A **kernel** is a function that runs on the GPU, designed to be executed simultaneously by thousands of threads. Each kernel launch produces one grid.
+
+## Thread
+
+Every thread performs the same operation, but on a different element of data. Suppose we have $2$ arrays in GPU memory:
+
+| Position: | 0 | 1 | 2 | ... | 5 | ... | 14 | 15 |
+|---|---|---|---|---|---|---|---|---|
+| thread id ($i$): | 0 | 1 | 2 | ... | 5 | ... | 14 | 15 |
+| $a$: | 3 | 1 | 4 | | 9 | | 9 | 3 |
+| $b$: | 2 | 7 | 1 | | 8 | | 4 | 5 |
+
+A thread corresponds to a position for an array element. If we want to sum the arrays, the operation each thread performs is
+
+$$c[i] = a[i] + b[i]$$
+
+Since we have $16$ positions, each thread sums simultaneously in $1$ clock cycle. A real GPU runs **hundreds of thousands** of threads at once — an H100 can keep up to $\sim 270{,}000$ threads resident across its SMs.
+
+## Warp
+
+A warp is a group of 32 threads that perform operations in parallel. Threads are never executed individually; they are launched together.
+
+Suppose a kernel runs 64 threads, each thread with an id 0–63. The GPU will partition threads into groups of 32:
+
+- Warp 1 corresponds to thread ids 0–31
+- Warp 2 corresponds to thread ids 32–63
+
+Inside a warp each thread gets a **lane**:
+
+Warp 1
+| Lane | 0 | 1 | 2 | ... | 30 | 31 |
+|---|---|---|---|---|---|---|
+| Thread id | 0 | 1 | 2 | ... | 30 | 31 |
+
+Warp 2
+| Lane | 0 | 1 | 2 | ... | 30 | 31 |
+|---|---|---|---|---|---|---|
+| Thread id | 32 | 33 | 34 | ... | 62 | 63 |
+
+Every clock cycle the GPU issues **one instruction per warp**, and all 32 threads in the warp execute it in lockstep.
+
+![Warp @ 26:36 — 32 threads moving in step, executing one instruction across all lanes](images/yt_26-36_warp_simt.png)
+
+In the array-sum example, each thread holds its own copies of one element of $a$ and $b$ in its **registers** — tiny per-thread storage sitting right next to the lane. The instructions a thread executes are:
+
+1. Load $a[i]$ into a register
+2. Load $b[i]$ into a register
+3. Add the two registers
+4. Store the result back into the GPU's memory for array $c$
+
+One instruction causes all 32 threads in a warp to do this at once, each on its own data — an example of **single-instruction, multiple-threads (SIMT)**.
+
+## Block
+
+A block is a group of warps that work together on a single SM. They share fast on-chip memory.
+
+Not all warps complete tasks in the same time; to avoid complications when some warps run ahead of others, **barriers** are used to synchronise warps before accumulating results.
+
+![Block barriers @ 30:19 — four warps writing partial sums into shared memory; a barrier prevents warp 0 from reading before the others finish](images/yt_30-19_block_barriers.png)
+
+## Grid
+
+Multiple blocks are grouped to form a **grid**. A GPU hands blocks to available SMs for computation; blocks are dealt to SMs in **waves**.
+
+**Example:** Suppose we have a $5120$-element array and a block size of $256$ ($32 \times 8$) threads. Cutting the array gives $\lceil 5120 / 256 \rceil = 20$ sections. A kernel launches all $20$ blocks at once. If only $4$ SMs are available and each SM can hold $2$ blocks at a time, then $8$ blocks compute concurrently per wave.
+
+Since $20$ blocks cannot fit in one wave, the GPU serves them in successive waves:
+
+| | B1 (SM 1) | B2 (SM 1) | ... | B7 (SM 4) | B8 (SM 4) |
+|---|---|---|---|---|---|
+| Wave 1: | $\checkmark$ | $\checkmark$ | | $\checkmark$ | $\checkmark$ |
+| Wave 2: | $\checkmark$ | $\checkmark$ | | $\checkmark$ | $\checkmark$ |
+| Wave 3: | $\checkmark$ | $\checkmark$ | | idle | idle |
+
+Within each block, warps perform operations on a section of the list.
+
+In wave 3, we only process $4$ blocks but the other $4$ SM slots remain idle. This is wasted compute — the other SMs have capacity but nothing to run. This is called the **tail effect**.
+
+## Conditional logic on warps
+
+Since one warp executes the same instruction across 32 threads, conditional logic becomes tricky because it splits the threads in a warp — this is called **warp divergence**.
+
+Suppose we have a rule:
+
+$$y = \begin{cases} 2x & \text{if } x > 4 \\ 0 & \text{otherwise} \end{cases}$$
+
+If our input is $[3, 1, 4, 1, 5, 9, 2, 6]$, we place the numbers on threads. Because the warp can only run **one** instruction at a time, the two branches of the `if` serialise onto consecutive cycles — threads whose branch isn't currently executing sit idle ($\phi$):
+
+| thread id                                        |   0    |   1    |   2    |   3    |   4    |   5    |   6    |   7    |
+| ------------------------------------------------ | :----: | :----: | :----: | :----: | :----: | :----: | :----: | :----: |
+| input $x$                                        |   3    |   1    |   4    |   1    |   5    |   9    |   2    |   6    |
+| cycle 1 — compute $2x$ (active if $x > 4$)       | $\phi$ | $\phi$ | $\phi$ | $\phi$ | **5**  | **9**  | $\phi$ | **6**  |
+| cycle 2 — compute $0 \cdot x$ (active otherwise) | **3**  | **1**  | **4**  | **1**  | $\phi$ | $\phi$ | **2**  | $\phi$ |
+
+Bold cells are the threads that fire on that cycle (showing the $x$ value they're processing); $\phi$ cells are idle. Notice that the two cycle rows are **complementary** — every thread is active in exactly one of the two cycles, never both — so the warp does $8$ threads' worth of useful work in $2$ cycles instead of $1$. That lost cycle is the cost of warp divergence.
+
+In practice we want to avoid this: fast kernels are structured so that whole warps take the same branch together, keeping divergence out of hot loops.
+
+# Inside a Single GPU
+
+![Detailed H100 anatomy: full die with 132 SMs tiled around a 50 MB L2 cache and 5 HBM3 stacks (80 GB total), plus a zoom-in showing one SM's 4 partitions (warp scheduler, 64 kB registers, 32 FP32 lanes), its Tensor Core, the 256 kB shared memory / L1 scratchpad at the bottom, and a memory-hierarchy legend](images/dgm_10_h100_anatomy.png)
+
+The diagram above is the full reference — you'll want to come back to it. The lecturer's original view of the die is also worth seeing:
+
+![H100 overview @ 15:48 — 132 streaming multiprocessors tile the die, L2 cache sits between them, HBM stacks line the edges](images/yt_15-48_inside_single_gpu.png)
+
+Each small green square is a **streaming multiprocessor (SM)** — the mini-processors that run kernel code. An H100 has $132$ SMs, each holding $128$ FP32 lanes, for a total of $128 \times 132 = 16{,}896$ lanes working in parallel across the chip. Between the SMs sits the **L2 cache**: $50 \text{ MB}$ of fast on-chip storage shared by all of them. Beside the chip sit the **HBM** stacks (High Bandwidth Memory), holding $80 \text{ GB}$ in total — the GPU's main memory. Inside each SM (bottom panel above), the $128$ lanes are organised into $4$ partitions sharing a single $256 \text{ kB}$ **shared memory / L1** scratchpad — the fastest memory a kernel can explicitly fill. The rest of this section walks through each of those pieces in turn.
+
+## SM
+
+![Inside a Streaming Multiprocessor — 4 identical partitions (each with warp scheduler, registers, 32 FP32 lanes) plus a Tensor Core and 256 kB shared memory / L1 cache](images/dgm_02_sm_interior.png)
+
+An SM is split into $4$ identical partitions. The FP32 lanes are small calculators that do the maths. The **warp scheduler** selects which group of $32$ lanes/threads run next.
+
+- **Registers** ($64 \text{ kB}$ per partition, $256 \text{ kB}$ per SM) are each thread's private notepad.
+- The **tensor core** is the matrix-multiply engine.
+- The **shared memory / L1** is a $256 \text{ kB}$ scratchpad shared by all threads in a block running on the SM.
+- There are $4$ partitions × $32$ lanes $= 128$ FP32 lanes per SM.
+
+## FP32 Lane
+
+A lane is a tiny calculator. Every clock cycle it takes $3$ numbers $a, b, c$ and computes $(a \times b) + c$ — an operation called a **fused multiply-add (FMA)**.
+
+![FP32 lane performing a fused multiply-add: inputs a and b flow into a multiplier, result is added to c](images/dgm_03_fp32_lane_fma.png)
+
+There are hence $2$ mathematical operations (one multiply + one add) every clock cycle.
+
+Each SM partition has 32 concurrent FP32 lanes. In one clock cycle, we obtain 32 results if each lane fires simultaneously.
+
+- Across all 4 partitions we get 128 results per cycle.
+- Across all 132 SMs on an H100 we get $16{,}896$ results per cycle.
+- With 2 FLOPs per cycle, we get $\sim 33{,}792$ FLOPs per cycle.
+- The chip runs at roughly $1.98 \text{ GHz}$ (boost), so $\sim 67$ trillion FP32 operations per second. We say **67 TFLOPS of FP32 math**.
+
+## Warp Scheduler
+
+For one 32-lane SM partition, in any clock cycle those 32 lanes can run one instruction for one warp — 32 threads at once.
+
+- warp 0: $\bullet \; \bullet \; \dots \; \bullet$ (Lanes)
+- warp 1: $\bullet \; \bullet \; \dots \; \bullet$
+- $\vdots$
+- warp $w$: $\bullet \; \bullet \; \dots \; \bullet$
+
+At any moment a partition can have many warps assigned to it, each wanting a turn on those 32 lanes. The **warp scheduler** decides who goes next. Every clock cycle, it picks one **ready** warp and sends that warp's next instruction to all 32 lanes.
+
+A warp is **ready** when its next instruction can run immediately. If it has requested data from memory, it is **stalled** — waiting until that data arrives. The scheduler skips stalled warps and keeps picking ready ones. While one warp waits, another one runs, so no clock cycle is wasted as long as _some_ warp is ready.
+
+We want warps to be busy. Suppose we have 4 warps, and after each cycle a warp must wait 3 cycles to get data from memory. Then the lanes are scheduled (per clock cycle) as follows:
+
+![Warp scheduler — 4 warps, each waiting 3 cycles for memory; scheduler cycles through them so lanes are never idle](images/dgm_04_warp_scheduler_4warps.png)
+
+$W_0$ runs at cycle 1. For cycles 2, 3, 4 it waits for memory. It is ready again at cycle 5 and goes back to the lanes. The schedule keeps computation happening every cycle.
+
+If we only had **one** warp that needed 3 cycles for memory, we'd get idle lanes in every memory-wait cycle:
+
+![Warp scheduler — only 1 warp available; lanes sit idle during each 3-cycle memory stall](images/dgm_05_warp_scheduler_1warp.png)
+
+Consequently GPUs like to have **many warps per SM** $\Rightarrow$ fewer idle cycles. This is called **high occupancy**.
+
+The lanes handle ordinary FP32 math. Dense matrix multiplications are instead routed to the **tensor cores**, described next.
+
+## Tensor Core
+
+Tensor cores are specialised units that perform fast matrix multiplications — they deliver orders-of-magnitude higher throughput for matmuls than the 32 ordinary lanes could. Fast deep-learning kernels are written to feed the tensor cores.
+
+# Memory
+
+## Hierarchy
+
+Every number a GPU computes with has to come from memory. A GPU has several kinds of memory, at different physical distances from the lanes on the chip.
+
+Memory hierarchy (closest to farthest):
+
+1. **Registers**: Small storage next to each lane. Instant to use, but each thread has very little memory, and no other thread can see it. Latency: $\sim 1$ cycle.
+2. **L1 / shared memory**: Small fast memory inside each SM. Shared by all threads running on the SM. Size: $256 \text{ kB}$ per SM. Latency: $\sim 30$ cycles.
+3. **L2 cache**: Memory shared by every SM on the chip. Slower but bigger. Size: $50 \text{ MB}$. Latency: $\sim 200$ cycles.
+4. **High Bandwidth Memory (HBM)**: The GPU's main memory — it holds all the tensors. Size: $\sim 80 \text{ GB}$. Latency: $\sim 500$ cycles.
+
+Close memory is fast but small; farther memory is bigger but slower.
+
+When discussing memory we talk about **latency** and **bandwidth**:
+
+- **Latency**: how long the first byte takes to arrive.
+- **Bandwidth**: how many bytes arrive per second once data starts to flow.
+
+HBM has **high bandwidth** *and* **high latency** — it's a big pipe, but the first byte takes a long time to show up. On-chip memory (registers, L1, L2) is the opposite: low latency, but a much smaller pool.
+
+On a GPU, the fast on-chip memories (L1/shared and L2 caches) are built from **SRAM** cells; HBM is built from **DRAM** cells. Registers aren't usually called SRAM — they're their own register file — but they share the "fast and small" character.
+
+A memory sends bits down wires:
+
+$$\text{bandwidth} = \text{number of wires} \times \text{how fast each wire sends bits}$$
+
+## High Bandwidth Memory
+
+Consider a single SM lane doing element-wise addition $c = a + b$ (ignore the subscript $i$). Every clock cycle the lane needs $a$ and $b$ brought in ($4$ bytes each) and $c$ written out ($4$ bytes). That's $12$ bytes handled per clock cycle per lane.
+
+- $128$ lanes per SM $\implies 1{,}536$ bytes per cycle per SM.
+- $132$ SMs on an H100 $\implies 132 \times 1{,}536 \approx 202{,}752$ bytes per cycle for the whole chip.
+- The chip runs at roughly $1.98$ billion cycles per second $\implies \sim 401 \text{ TB/s}$ of data demand across all lanes.
+
+However, HBM delivers data at only $3.35 \text{ TB/s}$ — about 120× short of the lanes' theoretical appetite. Hence GPUs have **two major requirements** that HBMs partially satisfy:
+
+1. **Wide memory.** An HBM has thousands of wires next to the chip connecting it to the GPU.
+2. **Reuse cached data.** We fetch data once from HBM and reuse it many times from the faster on-chip memory (registers, L1, L2). Minimising HBM traffic is the single biggest lever for kernel performance.
+
+## H100 Memory
+
+Around an H100 GPU die there are physically $6$ HBM stacks, $5$ of which are in use. The die & HBM stacks are mounted together on $1$ silicon base — called the **package**.
+
+Cutting one HBM stack vertically reveals:
+
+![HBM stack cutaway @ 46:33 — 8 DRAM dies stacked, TSVs (tiny wires) drilled through them, base logic die at the bottom](images/yt_46-33_hbm_stack.png)
+
+There are 8 HBM dies of $2 \text{ GB}$ each ($8 \times 2 = 16 \text{ GB}$ per stack) and a base logic die that talks to the GPU. Tiny vertical wires are drilled through every die — called **TSVs** (Through-Silicon Vias).
+
+![HBM package side view @ 46:47 — HBM stack and GPU die sit side-by-side on a silicon interposer connected by ~1,024 short wires](images/yt_46-47_hbm_interposer.png)
+
+The HBM stack and GPU die sit on a **silicon interposer**, connected by short wires. Each stack connects to the GPU die via $\sim 1{,}024$ wires.
+
+In total, we have:
+
+- $5$ HBM stacks × $16 \text{ GB}$ each $\Rightarrow 80 \text{ GB}$ memory
+- Each stack connects via $1{,}024$ wires $\Rightarrow 1{,}024 \times 5 = 5{,}120$ wires in total
+- Speed: $5{,}120 \times \sim 0.65 \text{ GB/s per wire} \approx 3.35 \text{ TB/s}$
+
+Total capacity at each level across the whole chip:
+
+| Level | Per-SM | Chip-wide total |
+|---|---|---|
+| Registers | $256 \text{ kB}$ | $132 \times 256 \text{ kB} \approx 33 \text{ MB}$ |
+| L1 / shared | $256 \text{ kB}$ | $132 \times 256 \text{ kB} \approx 33 \text{ MB}$ |
+| L2 cache | — (shared) | $50 \text{ MB}$ |
+| HBM | — (off-chip) | $80 \text{ GB}$ |
+
+We store most-recently-used data in the caches. The two principles every fast kernel obeys are:
+
+1. **Read from HBM as infrequently as possible** — reuse cached data.
+2. **Keep the compute busy** — schedule enough warps that the GPU always has work to run while others wait on memory.
+
+## SRAM — L1 and Shared Memory
+
+Next to the lanes, inside each SM, there is a small pool of very fast SRAM — the $\sim 256 \text{ kB}$ L1/shared memory block (the register file is a separate $\sim 256 \text{ kB}$ sitting even closer to the lanes). For data to reach the lanes from HBM takes $\sim 500$ cycles; from this on-SM memory it takes $\sim 30$ cycles.
+
+The $256 \text{ kB}$ L1/shared block is split between two uses:
+
+1. **L1 cache**: Automatic memory where the hardware keeps copies of recently used data.
+2. **Shared memory**: A scratchpad the kernel explicitly fills. It can be read by every thread in the block, which lets threads share data with each other.
+
+Suppose 4 warps need the same 8 numbers. If each warp requested them independently from HBM: $500 \text{ cycles} \times 4 \text{ warps} = 2{,}000$ cycles total.
+
+With SRAM, the numbers are fetched from HBM **once**, then each warp reads from SRAM:
+
+- HBM → SM: $500$ cycles
+- SM → warps: $4 \times 30 = 120$ cycles
+- Total: $620$ cycles  (**vs** $2{,}000$)
+
+# Anatomy of a GPU Cluster
+
+## PCI Express
+
+A **PCI Express (PCIe)** link is the road between the CPU and:
+
+1. GPU
+2. SSD
+3. Network card
+
+The road is composed of **PCIe lanes** — copper wires that carry data across. (These are a completely different "lane" from the FP32 lanes inside an SM; blame the terminology.) HBM is roughly $\sim 50\times$ faster than PCIe ($3.35 \text{ TB/s}$ vs $64 \text{ GB/s}$).
+
+## Many GPUs
+
+In practice we often have many GPUs. A single H100 holds $80 \text{ GB}$ in its HBM. A modern LLM with $70\text{B}$ parameters in FP16 is $140 \text{ GB}$ ($70\text{B} \times 2 \text{ bytes}$) for its weights alone — already larger than one GPU's memory, before you've allocated activations or a KV cache. The model is split across (at least) $2$ GPUs:
+
+![Pipeline parallelism: 70B FP16 model split across GPU 0 (layers 1–40) and GPU 1 (layers 41–80)](images/dgm_06_model_split_two_gpus.png)
+
+This arrangement — different layers on different GPUs — is **pipeline parallelism**. To produce a single token, GPU 0 computes layers 1–40 on the input, hands its activations to GPU 1, and GPU 1 finishes layers 41–80. The hand-off happens every decode step. For that hand-off GPUs communicate via **NVLink** — a direct GPU-to-GPU cable, capable of transferring $\sim 900 \text{ GB/s}$ per link (far faster than routing through PCIe).
+
+![NVLink: direct GPU-to-GPU interconnect at 900 GB/s](images/dgm_07_nvlink_two_gpus.png)
+
+A single server packs $8$ GPUs into one box (NVIDIA calls one of these a DGX node). An **NVSwitch** chip connects them all so every GPU can transfer data to every other GPU at full NVLink bandwidth:
+
+![Server: 8 GPUs connected all-to-all via a central NVSwitch](images/dgm_08_nvswitch_server.png)
+
+Training large LLMs needs many servers together. Servers are stacked into tall cabinets called **racks**; fill a room with racks and we have a GPU cluster.
+
+![One GPU training room: 4 racks × 4 servers × 8 GPUs = 128 GPUs, connected by an InfiniBand network switch](images/dgm_09_gpu_room.png)
+
+![GPU training room @ 14:41 — racks linked by a network switch; each rack holds several servers](images/yt_14-41_gpu_racks.png)
+
+Each rack holds $4$ servers, each server holds $8$ GPUs, so $4$ racks together hold $4 \times 4 \times 8 = 128$ GPUs.
+
+Each rack is connected to a network switch that routes data between servers. This switch — often **InfiniBand** — is how GPUs in different servers communicate.
+
+From a single GPU, data can travel to the following destinations (slower the farther it goes):
+
+| Destination | Via | Bandwidth |
+|---|---|---|
+| its own HBM | internal wires | $\sim 3{,}350 \text{ GB/s}$ |
+| a GPU in the **same server** | NVLink via NVSwitch | $\sim 900 \text{ GB/s}$ |
+| a GPU in **another server** | InfiniBand switch | $\sim 50 \text{ GB/s}$ |
+| CPU RAM on the same host | PCIe 5.0 ×16 | $\sim 64 \text{ GB/s}$ |
+
+The further the data has to travel, the slower it goes — which is why distributed training algorithms work hard to keep communication on the fastest tier possible, and why "where does each tensor live?" is the central question of GPU-scale engineering.
+
+# Tiling and Matmuls
+
+Let $A \in \mathbb{R}^{m \times p}$, $B \in \mathbb{R}^{p \times n}$. Then $C = AB \in \mathbb{R}^{m \times n}$
+A single element:
+$$
+c_{ij} = a_i^T b_j
+$$
+$$
+c_{ij} = a_{i1}b_{1j} + a_{i2}b_{2j} + \dots + a_{ip}b_{pj}
+$$
+$$
+c_{ij}= \sum_{k=1}^{p} a_{ik}b_{jk}
+$$
+
+FLOPs are $p$ multiplications + $(p-1)$ additions $\approx p^2$
+
+Consider $c_{ij}$ it requires row $a_i$ & column $b_j$. Then $c_{i2}$ requires $a_i$ row & column $b_2$ and so on.
+Tiling involves grouping elements in rows & columns & performing multiplication. Let $A$ be $4 \times 4$, $B$ be $4 \times 4$ and a tile be $2 \times 2$, then the first $2 \times 2$ tile of $C$ will be given by:
+
+$$
+A = \begin{bmatrix}
+a_{11} & a_{12} & a_{13} & a_{14} \\
+a_{21} & a_{22} & a_{23} & a_{24} \\
+\cdot & \cdot & \cdot & \cdot \\
+\cdot & \cdot & \cdot & \cdot
+\end{bmatrix}
+$$
+
+### Block $A_{11}$ & $A_{12}$
+$$
+A_{11} = \begin{bmatrix}
+a_{11} & a_{12} \\
+a_{21} & a_{22}
+\end{bmatrix}
+$$
+$$
+A_{12} = \begin{bmatrix}
+a_{13} & a_{14} \\
+a_{23} & a_{24}
+\end{bmatrix}
+$$
+
+### $B$
+$$
+B = \begin{bmatrix}
+b_{11} & b_{12} & \cdot & \cdot \\
+b_{21} & b_{22} & \cdot & \cdot \\
+b_{31} & b_{32} & \cdot & \cdot \\
+b_{41} & b_{42} & \cdot & \cdot
+\end{bmatrix}
+$$
+
+### Blocks $B_{11}$ & $B_{21}$
+$$
+B_{11} = \begin{bmatrix}
+b_{11} & b_{12} \\
+b_{21} & b_{22}
+\end{bmatrix}, \quad B_{21} = \begin{bmatrix}
+b_{31} & b_{32} \\
+b_{41} & b_{42}
+\end{bmatrix}
+$$
+
+### Desired block $C_{11}$
+$$
+C_{11} = \begin{bmatrix}
+c_{11} & c_{12} \\
+c_{21} & c_{22}
+\end{bmatrix}, \quad C = \begin{bmatrix}
+c_{11} & c_{12} & \cdot & \cdot \\
+c_{21} & c_{22} & \cdot & \cdot \\
+\cdot & \cdot & \cdot & \cdot \\
+\cdot & \cdot & \cdot & \cdot
+\end{bmatrix}
+$$
+
+Tile $C_{11} = A_{11}B_{11} + A_{12}B_{21}$
+
+Tiles start from HBM and are loaded to shared memory, SRAM. Then threads read the elements from tiles & compute elements for the output tile. SRAM holds a single $A$ & $B$ tile at a time so for 2 tiles, we need 2 iterations (assuming 1 SM for simplicity).
+
+$t = 0$
+
+| Threads | Register accumulators |
+| ------- | --------------------- |
+
+$T_1 : p_1^{(0)} = a_{11} b_{11} + a_{12} + b_{21}$ | $p_1^{(0)}$
+$T_2 : p_2^{(0)} = a_{11} b_{12} + a_{12} b_{22}$ | $p_2^{(0)}$
+$T_3 : p_3^{(0)} = a_{21} b_{11} + a_{22} b_{21}$ | $p_3^{(0)}$
+$T_4 : p_4^{(0)} = a_{21} b_{12} + a_{22} b_{22}$ | $p_4^{(0)}$
+
+(Partial accumulated sum)
+$t = 1$
+
+| Threads | Register |
+| ------- | -------- |
+$T_1 : p_1^{(1)} = a_{13} b_{31} + a_{14} b_{41}$ | $p_1^{(1)}$
+$T_2 : p_2^{(1)} = a_{13} b_{32} + a_{14} b_{42}$ | $p_2^{(1)}$
+$T_3 : p_3^{(1)} = a_{23} b_{31} + a_{24} b_{41}$ | $p_3^{(1)}$
+$T_4 : p_4^{(1)} = a_{23} b_{32} + a_{24} b_{42}$ | $p_4^{(1)}$
+
+Accumulate values
+
+Now we registers and write back the results
+$acc_1 = p_1^{(0)} + p_1^{(1)}$, $acc_2 = p_2^{(0)} + p_2^{(1)}$, $acc_3 = p_3^{(0)} + p_3^{(1)}$
+$acc_4 = p_4^{(0)} + p_4^{(1)}$
+
+In global memory we now have
+$$C_{11} = \begin{bmatrix} C_{11} = acc_1 & C_{12} = acc_2 \\ C_{21} = acc_3 & C_{22} = acc_4 \end{bmatrix}$$
+
+Next, advance to next tile $C_{12} = \begin{bmatrix} C_{13} & C_{14} \\ C_{23} & C_{24} \end{bmatrix}$
+
+This depends on tiles
+$$C_{12} = A_{11} B_{12} + A_{12} B_{22}$$
+
+![[Gemini_Generated_Image.jpeg]]
+
+Tiling cuts how much data moves from HBM/VRAM by retaining some loaded elements across many dot products inside on-chip SRAM/shared memory and registers.
+With tiling, we load each tile of $A$ & $B$ into SRAM once, share it across all threads in the block, & reuse every element across multiple outputs before discarding.
+
+# References
+
+1. Mayank Pratap Singh, *GPU Programming | Threads, Warps, HBM, FlashAttention | Triton Lecture 1* — <https://www.youtube.com/watch?v=dEZP1qUNTOk>
