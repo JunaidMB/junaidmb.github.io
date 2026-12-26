@@ -9,6 +9,7 @@ listing:
   filter-ui: false
 page-layout: full
 title-block-banner: false
+comments: false
 ---
 
 This section automatically displays my latest cheatsheets. Each cheatsheet provides quick reference commands, code snippets, and best practices.

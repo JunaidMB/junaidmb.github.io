@@ -9,6 +9,7 @@ listing:
   filter-ui: false
 page-layout: full
 title-block-banner: false
+comments: false
 ---
 
 Welcome to my blog! Here you'll find my latest thoughts, tutorials, and insights on software development, machine learning, and technology.
