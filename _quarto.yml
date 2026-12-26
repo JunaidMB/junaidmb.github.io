@@ -34,6 +34,17 @@ format:
     include-in-header:
       text: |
         <link rel="icon" type="image/x-icon" href="./favicon.png" />
+    comments:
+      giscus:
+        repo: JunaidMB/junaidmb.github.io
+        repo-id: R_kgDOPxvYcA
+        category: Comments
+        category-id: DIC_kwDOPxvYcM4DOZwW
+        mapping: og:title
+        reactions-enabled: true
+        loading: lazy
+        input-position: bottom
+        theme: light
 
 execute:
   freeze: auto
