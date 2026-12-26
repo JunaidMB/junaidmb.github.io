@@ -448,7 +448,7 @@ Next, advance to next tile $C_{12} = \begin{bmatrix} C_{13} & C_{14} \\ C_{23} &
 This depends on tiles
 $$C_{12} = A_{11} B_{12} + A_{12} B_{22}$$
 
-![[Gemini_Generated_Image.jpeg]]
+![](./images/matmul_image.jpeg)
 
 Tiling cuts how much data moves from HBM/VRAM by retaining some loaded elements across many dot products inside on-chip SRAM/shared memory and registers.
 With tiling, we load each tile of $A$ & $B$ into SRAM once, share it across all threads in the block, & reuse every element across multiple outputs before discarding.
