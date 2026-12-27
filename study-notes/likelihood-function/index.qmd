@@ -3,6 +3,9 @@ title: "The Likelihood Function"
 author: "Junaid Butt"
 date: today
 categories: [statistical inference, fundamentals]
+image: "./images/likelihood_cover.png"
+aliases:
+  - /study-notes/likelihood-function.html
 ---
 
 # Introductory Concepts

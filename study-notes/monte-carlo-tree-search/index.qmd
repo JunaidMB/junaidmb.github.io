@@ -4,6 +4,8 @@ author: "Junaid Butt"
 date: "2026-11-28"
 categories: [game theory, fundamentals]
 image: "./images/mcts_cover.png"
+aliases:
+  - /study-notes/monte-carlo-tree-search.html
 ---
 
 # Monte Carlo Tree Search (MCTS)
