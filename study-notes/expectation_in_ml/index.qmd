@@ -1,0 +1,830 @@
+---
+title: "Great Expectations"
+author: "Junaid Butt"
+date: 2026-12-27
+categories: [statistics, machine learning, reinforcement learning, study-notes]
+description: "A self-contained reference for the expectation operator in ML — random variables, LOTUS, importance sampling, the log-derivative trick, reparameterisation, and Jensen's inequality."
+image: "./images/cover.png"
+---
+
+The expectation operator turns up everywhere in machine learning and reinforcement learning. This is aimed to be a self contained reference for whenever confusion arises about how an expectation operator is being deployed.
+
+## Notation
+
+### Random variables and distributions
+
+**Random variables** are uppercase italic: $X, Y, R, G$. Their **realisations** are the matching lowercase: $x, y, r, g$. A random vector is also uppercase, e.g. $\mathbf{X} \in \mathbb{R}^n$.
+
+**Sample space** of $X$ is written $\mathcal{X}$. For a discrete $X$, $\mathcal{X}$ is a finite or countable set; for a continuous $X$, $\mathcal{X}$ is a subset of $\mathbb{R}$ (or $\mathbb{R}^n$).
+
+**Distributions** are lowercase $p, q$ (we treat these symbols as doing double duty for both the probability mass function on a discrete space and the probability density function on a continuous one — the sample space makes the type unambiguous).
+
+The statement $X \sim p$ reads "$X$ is a random variable with distribution $p$" — it does **not** mean "$X$ equals $p$". It is a declaration of *where $X$'s probability comes from*.
+
+**Parameter space** is $\Omega$ (Hogg's convention), with parameters $\theta \in \Omega$. We write $p_\theta$ or $p(\cdot\, ;\, \theta)$ when a distribution is parameterised.
+
+**Joint and conditional distributions.** $p_{X,Y}(x, y)$ is the joint pmf/pdf; $p_{Y\mid X}(y \mid x)$ is the conditional pmf/pdf of $Y$ given $X = x$. When context makes it obvious we drop the subscripts and write $p(x, y)$, $p(y \mid x)$.
+
+**Logarithms.** $\log$ means natural log ($\ln$) throughout.
+
+## Random Variables and Expectation
+
+A random variable $X$ is not a single number. It is a mapping that attaches each possible value $x$ in its sample space $\mathcal{X}$ to a probability $p(x)$. The expectation $\mathbb{E}[X]$ asks: if we collapsed the probability mass of a distribution to its centre, what would it be? The answer is a number: the operator eats a random variable and returns a scalar.
+
+Let $X$ be a **discrete** random variable with sample space $\mathcal{X}$ (finite or countable) and probability mass function $p: \mathcal{X} \to [0, 1]$ satisfying $\sum_{x \in \mathcal{X}} p(x) = 1$.
+
+**Definition 1.1 (Expectation, discrete).** The expectation of $X$ is
+$$
+\mathbb{E}[X] \;=\; \sum_{x \in \mathcal{X}} x\, p(x), \tag{1.1}
+$$
+provided the sum converges absolutely: $\sum_{x \in \mathcal{X}} |x|\, p(x) < \infty$. If this fails, $\mathbb{E}[X]$ is undefined.
+
+Let $X$ be a continuous random variable with sample space $\mathcal{X} \subseteq \mathbb{R}$ and probability density function $f: \mathcal{X} \to [0, \infty)$ satisfying $\int_{\mathcal{X}} f(x)\, dx = 1$.
+
+**Definition 1.2 (Expectation, continuous).** The expectation of $X$ is
+$$
+\mathbb{E}[X] \;=\; \int_{\mathcal{X}} x\, f(x)\, dx, \tag{1.2}
+$$
+provided $\int_{\mathcal{X}} |x|\, f(x)\, dx < \infty$.
+
+**Properties:**
+For random variables $X, Y$ with finite expectations and scalars $a, b \in \mathbb{R}$:
+
+- **Linearity.** $\mathbb{E}[a X + b Y] = a\, \mathbb{E}[X] + b\, \mathbb{E}[Y]$.
+- **Monotonicity.** If $X \leq Y$ pointwise (with probability 1), then $\mathbb{E}[X] \leq \mathbb{E}[Y]$.
+- **Constant.** $\mathbb{E}[c] = c$ for any constant $c$.
+- **Nonlinearity in $f$.** In general, $\mathbb{E}[f(X)] \neq f(\mathbb{E}[X])$. The equality holds only for affine $f$. Example (and the one you will meet every time you see Jensen's inequality): $\mathbb{E}[X^2] \geq (\mathbb{E}[X])^2$ for any $X$ with finite variance, with equality iff $X$ is constant.
+
+Linearity is the one property we will use the most, and its proof is one line: in the discrete case,
+$$
+\mathbb{E}[aX + bY] = \sum_{x, y} (ax + by)\, p(x, y) = a \sum_{x, y} x\, p(x, y) + b \sum_{x, y} y\, p(x, y) = a\,\mathbb{E}[X] + b\,\mathbb{E}[Y]. \qquad\blacksquare
+$$
+
+### The Law of the Unconscious Statistician (LOTUS)
+
+**Theorem 1.1 (LOTUS, discrete).** Let $X$ be a discrete random variable with pmf $p$ on $\mathcal{X}$, and let $f: \mathcal{X} \to \mathbb{R}$. Then provided $\sum_{x} |f(x)|\, p(x) < \infty$,
+$$
+\mathbb{E}[f(X)] \;=\; \sum_{x \in \mathcal{X}} f(x)\, p(x). \tag{1.3}
+$$
+
+**Proof.** Let $Y = f(X)$ and let $\mathcal{Y} = f(\mathcal{X})$ be its sample space. By definition,
+$$
+\mathbb{E}[Y] = \sum_{y \in \mathcal{Y}} y \cdot P(Y = y).
+$$
+The event $\{Y = y\}$ is the preimage $\{x \in \mathcal{X} : f(x) = y\}$, so
+$$
+P(Y = y) = \sum_{x : f(x) = y} p(x).
+$$
+Substituting,
+$$
+\mathbb{E}[Y] = \sum_{y \in \mathcal{Y}} y \sum_{x : f(x) = y} p(x) = \sum_{y \in \mathcal{Y}} \sum_{x : f(x) = y} f(x)\, p(x) = \sum_{x \in \mathcal{X}} f(x)\, p(x),
+$$
+where the last equality is just reindexing the double sum as a single sum over $\mathcal{X}$ (every $x$ belongs to exactly one preimage, namely the one for $y = f(x)$). $\blacksquare$
+
+The continuous analogue has the same structure with an integral replacing the sum; the proof uses change of variables rather than preimage decomposition. We state it without proof:
+
+**Theorem 1.2 (LOTUS, continuous).** Let $X$ have pdf $p$ on $\mathcal{X}$, and let $f: \mathcal{X} \to \mathbb{R}$ be measurable with $\int |f(x)|\, p(x)\, dx < \infty$. Then
+$$
+\mathbb{E}[f(X)] \;=\; \int_{\mathcal{X}} f(x)\, p(x)\, dx. \tag{1.4}
+$$
+Why is LOTUS important? Because we never need to compute the distribution of a function of $X$, $f(X)$, to compute its expectation. We can stay in the $X$ space and reweight.
+
+### Toy Example
+
+Let $X$ be a discrete random variable with sample space $\mathcal{X} = \{0, 1, 2\}$ and **two** candidate distributions:
+
+$$
+p(x) = \begin{cases} 1/2 & x = 0 \\ 1/4 & x = 1 \\ 1/4 & x = 2 \end{cases},
+\qquad
+q(x) = \begin{cases} 1/4 & x = 0 \\ 1/4 & x = 1 \\ 1/2 & x = 2 \end{cases}.
+$$
+
+
+Define a single function of $X$.
+$$
+f : \{0, 1, 2\} \to \mathbb{R}, \qquad f(x) = x^2.
+$$
+Compute $\mathbb{E}(X)$
+
+$$
+\mathbb{E}[X] = 0 \cdot \tfrac{1}{2} + 1 \cdot \tfrac{1}{4} + 2 \cdot \tfrac{1}{4} = 0 + \tfrac{1}{4} + \tfrac{1}{2} = \tfrac{3}{4}. \tag{1.5}
+$$
+Compute $\mathbb{E}(f(X))$, via LOTUS
+
+$$
+\mathbb{E}[f(X)] = \mathbb{E}[X^2] = \sum_{x \in \{0,1,2\}} x^2\, p(x) = 0^2 \cdot \tfrac{1}{2} + 1^2 \cdot \tfrac{1}{4} + 2^2 \cdot \tfrac{1}{4} = 0 + \tfrac{1}{4} + 1 = \tfrac{5}{4}. \tag{1.6}
+$$
+
+## Subscripted Expectations
+
+In ML equations the variable $X$ can represent the data distribution or a model distribution. $X$ almost always refers to a single data point, randomly drawn from a distribution.
+
+Since $X$ can live under 2 different distributions simultaneously, we have to explicitly state which one is meant inside the expectation operator.
+
+1) Data distribution, $p_{\text{data}}$: This distribution governs which data points are present in the real world. For instance, with MNIST, $p_{\text{data}}$ is the probability distribution over handwritten digit images and corresponding labels generated via real world processes. $p_{\text{data}}$ is never observed directly, but we have a finite dataset which consists of iid samples $x_1, \dots, x_N$, $x_i \sim p_{data}$.
+
+2) Model distribution, $p_{\theta}$: This distribution that a given model produces over the support. For every parameter setting, $\theta$, the model assigns a specific probability $p_{\theta}(x)$ to every point $x \in \mathcal{X}$. Changing $\theta$ changes which values $x$ the model considers likely. To illustrate, suppose $\theta_1 = (\mu_1, \Sigma_1)$ and $\theta_2 = (\mu_2, \Sigma_2)$ are parameters for different Multivariate Gaussians, $\theta_1$ and $\theta_2$ will yield different bell curves for $x \in \mathcal{X}$.
+
+The goal of most model training is to adjust $\theta$ such that $p_{\theta}$ is close to $p_{\text{data}}$
+Suppose we encounter the following
+
+$$\mathcal{L}(\theta) = \mathbb{E}[\log p_{\theta}(X)]$$
+
+The function being averaged, $\log p_\theta(x)$, is the log probability the model assigns to $x$. But $x$ could be an expectation over:
+
+1. $\mathbb{E}_{x \sim p_{\text{data}}}[\log p_\theta(x)]$: What is the average log probability the model assigns to real data
+2. $\mathbb{E}_{x \sim p_\theta}[\log p_\theta(x)]$: What is the average log probability the model assigns to data the model itself generates
+
+One is a measure of how well the model fits the world, the other is a measure of the model's own confidence in isolation over its own generations.
+
+We require a subscript with the expectation operator to be clear.
+For a random variable $x$ with sample space $\mathcal{X}$, a distribution $p$ on $\mathcal{X}$ and a function $f: \mathcal{X} \to \mathbb{R}$
+
+$$\mathbb{E}_{x \sim p}[f(x)] = \int_\mathcal{X} f(x) p(x) dx$$
+
+The subscript $x \sim p$ reads "$x$ is the dummy variable and its distribution is $p$".
+
+Note: changing $p$ changes the outcome of $\mathbb{E}$. $\mathbb{E}_{x \sim p}[f(x)] \neq \mathbb{E}_{x \sim q}[f(x)]$ if $p \neq q$.
+
+Example: Consider 2 distributions on a sample space,
+$\mathcal{X} = \{0, 1, 2\}$
+
+$p(0) = 1/2$, $p(1) = 1/4$, $p(2) = 1/4$
+
+$q(0) = 1/4$, $q(1) = 1/4$, $q(2) = 1/2$
+
+$f(x) = x^2$
+
+$$\mathbb{E}_{x \sim p}[x^2] = \sum_x x^2 p(x) = (0^2 \times 1/2) + (1^2 \times 1/4) + (2^2 \times 1/4) = 5/4$$
+
+$$\mathbb{E}_{x \sim q}[x^2] = \sum_x x^2 q(x) = (0^2 \times 1/4) + (1^2 \times 1/4) + (2^2 \times 1/2) = 9/4$$
+
+**Importance Sampling Identity:** Let $p, q$ be distributions on the same sample space $\mathcal{X}$, with $q(x) > 0$ whenever $p(x)f(x) \neq 0$. Then
+$$\mathbb{E}_{x \sim p}[f(x)] = \mathbb{E}_{x \sim q}\left[ \frac{p(x)}{q(x)} f(x) \right]$$
+
+*Proof:*
+
+$$\mathbb{E}_{x \sim p}[f(x)] = \int f(x) p(x)  dx$$
+
+$$ \mathbb{E}_{x \sim p}[f(x)] = \int f(x) \frac{p(x)}{q(x)} q(x) \, dx $$
+
+$$\mathbb{E}_{x \sim p}[f(x)] = \mathbb{E}_{x \sim q}\left[ \frac{p(x)}{q(x)} f(x) \right] $$
+
+The identity represents how you transform one distribution's expectation to another. The ratio $\frac{p(x)}{q(x)}$ is the importance weight.
+
+Applying to the previous example, $f(x) = x^2$. Since
+$$
+\mathbb{E}_{x \sim q}\!\left[\, \frac{p(x)}{q(x)} x^2 \,\right] \;=\; \mathbb{E}_{x \sim p}[x^2] \;=\; \sum_x \frac{p(x)}{q(x)} x^2\, q(x),
+$$
+for $\mathcal{X} = \{0, 1, 2\}$ we compute
+$$
+\begin{aligned}
+\mathbb{E}_{x \sim q}\!\left[\, \frac{p(x)}{q(x)} x^2 \,\right]
+&= \frac{p(0)}{q(0)} \cdot 0^2 \cdot \tfrac{1}{4} \;+\; \frac{p(1)}{q(1)} \cdot 1^2 \cdot \tfrac{1}{4} \;+\; \frac{p(2)}{q(2)} \cdot 2^2 \cdot \tfrac{1}{2} \\
+&= \frac{1/2}{1/4} \cdot 0 \cdot \tfrac{1}{4} \;+\; \frac{1/4}{1/4} \cdot 1 \cdot \tfrac{1}{4} \;+\; \frac{1/4}{1/2} \cdot 4 \cdot \tfrac{1}{2} \\
+&= 0 \;+\; \tfrac{1}{4} \;+\; 1 \;=\; \tfrac{5}{4}.
+\end{aligned}
+$$
+
+
+## Conditional Expectations
+
+The conditional distribution of a random variable $Y$ given that another random variable $X$ takes a value $x$ is asking for the distribution of $Y$ in a world filtered to cases where $X = x$.
+
+It is denoted
+$$p(y \mid x) \;=\; \frac{p(x, y)}{p(x)}.$$
+
+Once we have a conditional distribution, the **conditional expectation** is an expectation applied to that conditional distribution. Informally: "what is the average of $Y$ in the world where $X = x$?" This is denoted $\mathbb{E}[Y \mid X = x]$.
+
+Let $(X, Y)$ be a pair of random variables with joint distribution $p(x, y)$ on $\mathcal{X} \times \mathcal{Y}$, marginal $p(x) = \sum_{y} p(x, y)$, and conditional $p(y \mid x) = p(x, y) / p(x)$.
+
+For a function $h: \mathcal{X} \times \mathcal{Y} \to \mathbb{R}$,
+$$
+\mathbb{E}[h(X, Y) \mid X = x] \;=\; \sum_{y \in \mathcal{Y}} h(x, y)\, p(y \mid x).
+$$
+$X$ is pinned to the value $x$ and the only randomness left is in $Y$.
+
+We can also view the conditional expectation **as a random variable**. The map $x \mapsto \mathbb{E}[h(X, Y) \mid X = x]$ defines a new random variable whose randomness is inherited from $X$:
+$$
+\mathbb{E}[h(X, Y) \mid X] \;=\; g(X), \quad\text{where}\quad g(x) \;=\; \mathbb{E}[h(X, Y) \mid X = x].
+$$
+
+Two different objects, both worth distinguishing:
+
+- $\mathbb{E}[h(X, Y) \mid X = x]$ is a **number** — a function of the fixed value $x$.
+- $\mathbb{E}[h(X, Y) \mid X]$ is a **random variable** — equal to $g(X)$, i.e. the function above evaluated at the random $X$.
+
+### Tower Property / Law of Total Expectation
+
+For a jointly distributed $(X, Y)$ and any function $h$ with finite expectation,
+$$
+\mathbb{E}[h(X, Y)] \;=\; \mathbb{E}\!\big[\, \mathbb{E}[h(X, Y) \mid X] \,\big].
+$$
+
+**Proof.** Factor $p(x, y) = p(x)\, p(y \mid x)$. In the discrete case,
+$$
+\begin{aligned}
+\mathbb{E}[h(X, Y)]
+&= \sum_{x, y} h(x, y)\, p(x, y) \\
+&= \sum_{x, y} h(x, y)\, p(x)\, p(y \mid x) \\
+&= \sum_{x} p(x) \sum_{y} h(x, y)\, p(y \mid x) \\
+&= \sum_{x} p(x)\, \mathbb{E}[h(X, Y) \mid X = x] \\
+&= \mathbb{E}\!\big[\, \mathbb{E}[h(X, Y) \mid X] \,\big]. \qquad\blacksquare
+\end{aligned}
+$$
+
+The last line uses LOTUS on the function $g(x) = \mathbb{E}[h(X, Y) \mid X = x]$: the outer expectation averages $g$ against the marginal $p(x)$.
+
+With subscripts written out:
+$$
+\mathbb{E}_{(X, Y) \sim p}[h(X, Y)] \;=\; \mathbb{E}_{X \sim p}\!\big[\, \mathbb{E}_{Y \sim p(\cdot \mid X)}[h(X, Y)] \,\big].
+$$
+
+#### Corollary: constant-in-$Y$ factors come out of the inner expectation
+
+If $h(X, Y) = a(X)\, b(X, Y)$, then
+$$
+\mathbb{E}_{Y \sim p(\cdot \mid X)}[a(X)\, b(X, Y)] \;=\; a(X) \cdot \mathbb{E}_{Y \sim p(\cdot \mid X)}[b(X, Y)].
+$$
+Inside the inner expectation, $X$ is held fixed, so any function of $X$ alone is a constant from that expectation's point of view. (This pattern recurs when deriving the policy gradient.)
+
+### Example: computing $\mathbb{E}[Y]$ via tower
+
+Consider a joint $(X, Y)$ with $X \in \{0, 1, 2\}$ under $p(0) = 1/2$, $p(1) = 1/4$, $p(2) = 1/4$, and $Y \in \{0, 1\}$ with conditional probabilities
+$$
+p(Y = 1 \mid X = x) \;=\; \tfrac{x}{2}, \qquad p(Y = 0 \mid X = x) \;=\; 1 - \tfrac{x}{2}.
+$$
+
+Compute $\mathbb{E}[Y]$ by tower. Step 1 — form the inner conditional expectation as a function of $x$:
+$$
+\mathbb{E}[Y \mid X = x] \;=\; 0 \cdot \left(1 - \tfrac{x}{2}\right) + 1 \cdot \tfrac{x}{2} \;=\; \tfrac{x}{2}.
+$$
+So $g(x) = x/2$, and the random-variable version is $\mathbb{E}[Y \mid X] = X/2$.
+
+Step 2 — take the outer expectation over $X$:
+$$
+\mathbb{E}[Y] \;=\; \mathbb{E}[\mathbb{E}[Y \mid X]] \;=\; \mathbb{E}[X/2] \;=\; \tfrac{1}{2}\, \mathbb{E}[X] \;=\; \tfrac{1}{2} \cdot \tfrac{3}{4} \;=\; \tfrac{3}{8}.
+$$
+
+(The step $\mathbb{E}[X/2] = \tfrac{1}{2}\mathbb{E}[X]$ uses linearity, and $\mathbb{E}[X] = 3/4$ comes from the earlier toy-example calculation.)
+
+## Applications of Expectations
+
+I want to make some remarks about how expectations are used within reinforcement learning.
+
+An RL agent acts in an environment one step at a time. At each step, it observes a state, selects an action and gets a reward, then it moves to a new state. We repeat these steps. One complete run of this process from start to finish is called a **trajectory**.
+
+Trajectories are not fixed; they inherit randomness from two sources:
+
+1. The agent's action choice is often stochastic — the agent follows a **policy** $\pi$ which, given a state, returns a probability distribution over actions. When the policy is parameterised by $\theta$, we write $\pi_\theta$.
+2. The environment's response to an action is often stochastic too.
+
+Running the agent twice from the same start, even under an identical policy, yields two different trajectories. The trajectory is itself a random object; we denote it $\tau$.
+
+Suppose we assign each trajectory a **return** $G(\tau)$, a single scalar summarising how good that trajectory was. The **expected return**
+$$
+\mathbb{E}_{\tau \sim \pi}[G(\tau)]
+$$
+takes the scalar function $G$, averages it over the distribution over trajectories induced by running $\pi$ in this environment, and returns one number. Structurally this is the same LOTUS object we met before,
+$$
+\mathbb{E}_{X \sim p}[f(X)],
+$$
+with $f$ playing the role of $G$ and $p$ a (very structured) distribution over trajectories.
+
+The next question is: why do we so often *maximise* an expectation? A parameterised policy $\pi_\theta$ does not produce a single return — it produces a whole **distribution over returns**, specifically the pushforward of the trajectory distribution $p_{\pi_\theta}(\tau)$ through the scalar map $G: \mathcal{T} \to \mathbb{R}$. Call this distribution $p_{\pi_\theta}^G$.
+
+Each $\theta$ induces a *different* distribution over returns $p^G_{\pi_\theta}$. To compare two policies you have to compare two distributions. But distributions are not scalar — they do not admit a total ordering on their own. To rank them you have to **collapse each distribution into one number** by applying a scalar functional $F$, and then rank by that number:
+$$
+\theta^\ast \;=\; \arg\max_\theta F\!\left[\, p^G_{\pi_\theta} \,\right].
+$$
+The default choice is $F = \mathbb{E}$, giving $J(\theta) = \mathbb{E}_{\tau \sim \pi_\theta}[G(\tau)]$. The expectation operator collapses a distribution into its mean; when we maximise $J$ we are maximising the average return across trajectories. Equivalently, we are shifting probability mass in the trajectory distribution $p_{\pi_\theta}(\tau)$ toward high-return trajectories.
+
+## Expectation with Calculus operators
+
+> Note: This section is AI generated because it's a lookup of theorems and derivations and not explanations.
+
+Expectations get combined with other operators constantly — you differentiate them, split nested ones, push logs through them, approximate them by sampling. Each combination has its own rule for whether the swap is legal. This section is the lookup.
+
+Four interactions show up most often:
+
+1) $\mathbb{E}$ with arithmetic / linear combinations — always legal.
+2) $\mathbb{E}$ with another $\mathbb{E}$ (nested or iterated) — legal under absolute integrability (Fubini).
+3) $\mathbb{E}$ with $\frac{d}{d\theta}$ — depends on whether the distribution carries $\theta$. Two workarounds when it does.
+4) $\mathbb{E}$ with $\log$ (and more generally convex/concave functions) — not legal in general; Jensen gives a one-sided bound that drives ELBO and entropy-regularised objectives.
+
+If you're skimming, §5 (the log-derivative trick) is the one you'll meet most in RL. The single sentence to remember: **$\mathbb{E}$ is a linear operator that is secretly an integral** — almost every rule below is a consequence of that.
+
+### 1 The operator view of $\mathbb{E}$
+
+An operator eats a function and returns either another function or a number. Three familiar ones:
+
+- $\frac{d}{dx}$ eats a function of $x$, returns another function of $x$.
+- $\int_a^b (\cdot)\, dx$ eats a function of $x$, returns a number.
+- $\log(\cdot)$ eats a positive number, returns a number.
+
+$\mathbb{E}_{X \sim p}[\cdot]$ fits in: it eats a function of $X$ and returns a number. Compare its definition to a plain integral,
+$$
+\int_{\mathcal{X}} f(x)\, dx \quad\text{vs.}\quad \mathbb{E}_{X \sim p}[f(X)] = \int_{\mathcal{X}} f(x)\, p(x)\, dx.
+$$
+Only difference: the factor $p(x)$. So $\mathbb{E}_{X \sim p}$ is just the integral against the probability measure $p(x)\, dx$ — an ordinary integral with a weighting. Every theorem about integrals (Fubini, Leibniz, change of variables) is therefore a theorem about expectations. The rest of this section is picking the ones that come up most.
+
+#### 1.1 Basic rules we'll invoke
+
+A few calculus facts the proofs below cite by label. If something feels rusty, this is the glossary.
+
+**(L1) Linearity of the derivative.** For differentiable $f, g$ and constants $a, b$,
+$$
+\frac{d}{dx}\big[a\, f(x) + b\, g(x)\big] \;=\; a\, f'(x) + b\, g'(x).
+$$
+
+**(L2) Chain rule.**
+$$
+\frac{d}{dx}\, f(g(x)) \;=\; f'(g(x)) \cdot g'(x).
+$$
+
+**(L3) Product rule.**
+$$
+\frac{d}{dx}\big[f(x)\, g(x)\big] \;=\; f'(x)\, g(x) + f(x)\, g'(x).
+$$
+
+**(L4) Derivative of $\log$.** $\frac{d}{dx} \log x = \frac{1}{x}$ on $(0, \infty)$.
+
+**(L5) Log-derivative identity.** Combining (L2) and (L4): for any positive, differentiable $h$,
+$$
+\frac{d}{dx} \log h(x) \;=\; \frac{h'(x)}{h(x)}. \tag{$\star$}
+$$
+Rearranged: $h'(x) = h(x) \cdot \frac{d}{dx} \log h(x)$. That rearrangement is the entire content of the "log-derivative trick" in §5.
+
+**(L6) Linearity of integration (and summation).**
+$$
+\int \big[a\, f(x) + b\, g(x)\big]\, dx \;=\; a \int f(x)\, dx + b \int g(x)\, dx,
+$$
+same with $\int$ replaced by $\sum$ in the discrete case.
+
+**(L7) Leibniz's rule — differentiating under the integral.** Under mild regularity (continuity of $\partial_\theta f$, a dominating integrable function),
+$$
+\frac{d}{d\theta} \int f(x, \theta)\, dx \;=\; \int \frac{\partial f(x, \theta)}{\partial \theta}\, dx.
+$$
+Hypotheses hold automatically in every setting here. In the finite discrete case this is just (L1) applied to a finite sum.
+
+**(L8) Log of a product.** $\log(ab) = \log a + \log b$, hence $\log \prod_i a_i = \sum_i \log a_i$.
+
+When a proof writes "by (L5)" it means exactly the identity above.
+
+### 2 $\mathbb{E}$ with arithmetic: linearity
+
+For random variables $X, Y$ with finite expectations and scalars $a, b$,
+$$
+\mathbb{E}[aX + bY] \;=\; a\, \mathbb{E}[X] + b\, \mathbb{E}[Y]. \tag{2.1}
+$$
+More generally, $\mathbb{E}[\sum_i c_i X_i] = \sum_i c_i \mathbb{E}[X_i]$. Constants factor out; sums commute with the operator.
+
+This is just linearity of integration (L6) applied to a probability-weighted integrand. $\mathbb{E}$ inherits linearity from $\int$; nothing new.
+
+**Proof of (2.1).** Let $p(x, y)$ be the joint distribution of $(X, Y)$.
+
+Step 1 — write the LHS as an integral (LOTUS applied to $(x, y) \mapsto ax + by$):
+$$
+\mathbb{E}[aX + bY] \;=\; \int (a x + b y)\, p(x, y)\, dx\, dy.
+$$
+
+Step 2 — by (L6),
+$$
+= a \int x\, p(x, y)\, dx\, dy \;+\; b \int y\, p(x, y)\, dx\, dy.
+$$
+
+Step 3 — integrating the joint over $y$ gives the marginal $p_X$, so
+$$
+\int x \int p(x, y)\, dy\, dx \;=\; \int x\, p_X(x)\, dx \;=\; \mathbb{E}[X],
+$$
+and likewise the second integral equals $\mathbb{E}[Y]$.
+
+Step 4 — assemble:
+$$
+\mathbb{E}[aX + bY] \;=\; a\, \mathbb{E}[X] + b\, \mathbb{E}[Y]. \quad\blacksquare
+$$
+
+Notice what's *not* required: independence of $X, Y$, equal distributions, or finite variance. Linearity holds whenever the means are finite.
+
+#### 2.1 What linearity doesn't give you
+
+Linearity is about linear combinations of *random variables*, not of general functions. For nonlinear $f$, $\mathbb{E}[f(X)] \neq f(\mathbb{E}[X])$. Two failures come up constantly:
+
+- $\mathbb{E}[X^2] \neq (\mathbb{E}[X])^2$ (gap = variance of $X$, zero only for constants).
+- $\mathbb{E}[\log X] \neq \log \mathbb{E}[X]$ (Jensen's inequality, §7).
+
+#### 2.2 Toy check
+
+From earlier: $\mathbb{E}[X] = 3/4$, $\mathbb{E}[X^2] = 5/4$. By linearity, $\mathbb{E}[X + X^2] = 2$.
+
+Direct check: $X + X^2$ takes values $0, 2, 6$ at $x = 0, 1, 2$:
+$$
+\mathbb{E}[X + X^2] = 0 \cdot \tfrac{1}{2} + 2 \cdot \tfrac{1}{4} + 6 \cdot \tfrac{1}{4} = 2. \quad\checkmark
+$$
+
+### 3 $\mathbb{E}$ with another $\mathbb{E}$: iterated and interchanged expectations
+
+Recap of the tower property from earlier: for a joint pair $(X, Y)$ with $p(x, y) = p(x)\, p(y \mid x)$,
+$$
+\mathbb{E}_{(X, Y) \sim p}[h(X, Y)] \;=\; \mathbb{E}_{X \sim p}\!\big[\, \mathbb{E}_{Y \sim p(\cdot \mid X)}[h(X, Y)] \,\big]. \tag{2.2}
+$$
+Nested expectation — inner one with $X$ fixed, outer one over $X$.
+
+Fubini sharpens this: the two steps can be done **in either order**.
+
+**Theorem 1 (Fubini, for expectations).** If $(X, Y)$ has joint distribution $p$ and $\mathbb{E}[|h(X, Y)|] < \infty$, then
+$$
+\mathbb{E}_{X \sim p_X}\!\big[\, \mathbb{E}_{Y \sim p(\cdot \mid X)}[h(X, Y)] \,\big] \;=\; \mathbb{E}_{Y \sim p_Y}\!\big[\, \mathbb{E}_{X \sim p(\cdot \mid Y)}[h(X, Y)] \,\big] \;=\; \mathbb{E}_{(X, Y) \sim p}[h(X, Y)]. \tag{2.3}
+$$
+
+**Proof (discrete case).** By LOTUS,
+$$
+\mathbb{E}_{(X, Y) \sim p}[h(X, Y)] \;=\; \sum_{x, y} h(x, y)\, p(x, y).
+$$
+This is a double sum. Provided it converges **absolutely** — i.e. $\sum_{x, y} |h(x, y)|\, p(x, y) < \infty$, which is exactly our hypothesis — we can reorder its terms however we like without changing the total.
+
+Order 1 — sum over $y$ first. Factor $p(x, y) = p_X(x)\, p(y \mid x)$ and pull $p_X(x)$ out of the inner sum:
+$$
+\sum_{x, y} h(x, y)\, p(x, y) \;=\; \sum_x p_X(x) \underbrace{\sum_y h(x, y)\, p(y \mid x)}_{=\, \mathbb{E}_{Y \sim p(\cdot \mid X = x)}[h(x, Y)]} \;=\; \mathbb{E}_{X \sim p_X}\!\big[\, \mathbb{E}_{Y \sim p(\cdot \mid X)}[h(X, Y)] \,\big].
+$$
+
+Order 2 — sum over $x$ first. Same algebra with $p(x, y) = p_Y(y)\, p(x \mid y)$ gives
+$$
+\sum_{x, y} h(x, y)\, p(x, y) \;=\; \mathbb{E}_{Y \sim p_Y}\!\big[\, \mathbb{E}_{X \sim p(\cdot \mid Y)}[h(X, Y)] \,\big].
+$$
+
+Both equal the original joint expectation. $\blacksquare$
+
+Why absolute integrability matters: the move that did the real work was "reorder the terms of a sum." For absolutely convergent sums this is legal; for merely conditionally convergent ones it is not — Riemann's rearrangement theorem shows you can get *any* real total by choosing the order. The hypothesis $\mathbb{E}[|h|] < \infty$ rules that pathology out. In every finite-sum case Fubini just works, no need to check.
+
+#### 3.1 When Fubini is useful
+
+1) **Pick the easier order.** If $\mathbb{E}_{X}[\mathbb{E}_{Y \mid X}]$ is hard but $\mathbb{E}_{Y}[\mathbb{E}_{X \mid Y}]$ is easy, swap.
+2) **Collapse a nuisance variable.** If $h(X, Y)$ simplifies to depend only on $X$ after the inner expectation, drop the $Y$ integration early. The policy-gradient baseline identity is this move: an action-independent quantity pulls out of the inner action-expectation, and the outer state-expectation collapses it.
+
+#### 3.2 Toy check
+
+From the Conditional Expectations section, $\mathbb{E}[Y] = 3/8$ computed two ways: directly from the joint, and via tower with $\mathbb{E}[Y \mid X] = X/2$ then $\mathbb{E}[X/2] = 3/8$. Conditioning on $Y$ first also gives $3/8$ but is messier because the conditional of $X$ given $Y$ is less structured. Fubini says pick whichever direction is cleaner.
+
+### 4 $\mathbb{E}$ with $\frac{d}{d\theta}$: differentiation under the integral
+
+This is the interaction that drives every gradient-based algorithm in ML. The question: when is
+$$
+\frac{d}{d\theta}\, \mathbb{E}[\cdots] \;=\; \mathbb{E}\!\left[\frac{d}{d\theta} \cdots\right]?
+$$
+
+The answer depends on which part of the expectation carries $\theta$ — the function, the distribution, or both. Three cases.
+
+Intuition: an expectation is (function) $\times$ (probability weight), integrated. If $\theta$ sits only in the function, the weight is a constant from $\theta$'s point of view and the swap is clean. If $\theta$ sits in the weight, differentiating changes the weight and we have to account for it. If it sits in both, product rule splits them.
+
+#### 4.1 Case 1: function carries $\theta$, distribution does not
+
+Setup: $J(\theta) = \mathbb{E}_{X \sim p}[f_\theta(X)]$ with $p$ not depending on $\theta$. Swap freely:
+$$
+\frac{d J(\theta)}{d\theta} \;=\; \mathbb{E}_{X \sim p}\!\left[\, \frac{\partial f_\theta(X)}{\partial \theta} \,\right]. \tag{2.4}
+$$
+
+**Proof of (2.4).**
+
+Step 1 — write $J$ as an integral:
+$$
+J(\theta) \;=\; \int f_\theta(x)\, p(x)\, dx.
+$$
+
+Step 2 — by Leibniz (L7), swap derivative and integral:
+$$
+\frac{dJ(\theta)}{d\theta} \;=\; \int \frac{\partial}{\partial \theta}\big[f_\theta(x)\, p(x)\big]\, dx.
+$$
+
+Step 3 — $p(x)$ is a $\theta$-constant, so by (L1) it comes out:
+$$
+\frac{\partial}{\partial \theta}\big[f_\theta(x)\, p(x)\big] \;=\; p(x) \cdot \frac{\partial f_\theta(x)}{\partial \theta}.
+$$
+
+Step 4 — recognise the integral as an expectation:
+$$
+\frac{dJ(\theta)}{d\theta} \;=\; \int \frac{\partial f_\theta(x)}{\partial \theta}\, p(x)\, dx \;=\; \mathbb{E}_{X \sim p}\!\left[\frac{\partial f_\theta(X)}{\partial \theta}\right]. \quad\blacksquare
+$$
+
+This is the case for ordinary supervised learning: $\mathcal{L}(\theta) = \mathbb{E}_{X \sim p_{\text{data}}}[\ell(X; \theta)]$ has $\theta$ only in $\ell$, not in $p_{\text{data}}$. So $\nabla_\theta \mathcal{L} = \mathbb{E}_{X \sim p_{\text{data}}}[\nabla_\theta \ell(X; \theta)]$ — and that's why mini-batch SGD works, because per-example gradients averaged over a batch are unbiased estimates of the full gradient.
+
+#### 4.2 Case 2: distribution carries $\theta$, function does not
+
+Setup: $J(\theta) = \mathbb{E}_{X \sim p_\theta}[f(X)]$ with $f$ not depending on $\theta$. The naive swap gives the wrong answer here: if we push $\partial_\theta$ through the subscript as if it were fixed, we get $\mathbb{E}_{X \sim p_\theta}[\partial_\theta f(X)] = \mathbb{E}[0] = 0$, which would say $J$ is constant in $\theta$. But $J(\theta) = \int f(x)\, p_\theta(x)\, dx$ obviously depends on $\theta$ through $p_\theta$. The naive swap ignores exactly where all the $\theta$-dependence lives.
+
+Correct derivation:
+
+Step 1 — write $J$ as an integral:
+$$
+J(\theta) \;=\; \int f(x)\, p_\theta(x)\, dx.
+$$
+
+Step 2 — by Leibniz (L7):
+$$
+\frac{dJ(\theta)}{d\theta} \;=\; \int \frac{\partial}{\partial \theta}\big[f(x)\, p_\theta(x)\big]\, dx.
+$$
+
+Step 3 — now $f(x)$ is the $\theta$-constant, so by (L1) it pulls out:
+$$
+\frac{\partial}{\partial \theta}\big[f(x)\, p_\theta(x)\big] \;=\; f(x) \cdot \frac{\partial p_\theta(x)}{\partial \theta}.
+$$
+
+Step 4 — substitute:
+$$
+\frac{dJ(\theta)}{d\theta} \;=\; \int f(x)\, \frac{\partial p_\theta(x)}{\partial \theta}\, dx. \tag{2.5}
+$$
+
+(2.5) is **not** an expectation under $p_\theta$: the weight on $f(x)$ is $\partial_\theta p_\theta$, not $p_\theta$. It's a well-defined number, but you can't estimate it by sampling from $p_\theta$ since $\partial_\theta p_\theta$ isn't a probability (it can go negative).
+
+Two moves turn (2.5) back into an expectation: §5 (log-derivative) and §6 (reparameterization).
+
+#### 4.3 Case 3: both carry $\theta$
+
+Setup: $J(\theta) = \mathbb{E}_{X \sim p_\theta}[f_\theta(X)]$ with $\theta$ in both. Product rule splits the derivative into two terms.
+
+Step 1 — write $J$ as an integral:
+$$
+J(\theta) \;=\; \int f_\theta(x)\, p_\theta(x)\, dx.
+$$
+
+Step 2 — Leibniz (L7):
+$$
+\frac{dJ(\theta)}{d\theta} \;=\; \int \frac{\partial}{\partial \theta}\big[f_\theta(x)\, p_\theta(x)\big]\, dx.
+$$
+
+Step 3 — product rule (L3):
+$$
+\frac{\partial}{\partial \theta}\big[f_\theta(x)\, p_\theta(x)\big] \;=\; \frac{\partial f_\theta(x)}{\partial \theta}\, p_\theta(x) + f_\theta(x)\, \frac{\partial p_\theta(x)}{\partial \theta}.
+$$
+
+Step 4 — split the integral by (L6) and recognise the first term as an expectation under $p_\theta$:
+$$
+\frac{dJ(\theta)}{d\theta} \;=\; \mathbb{E}_{X \sim p_\theta}\!\left[\frac{\partial f_\theta(X)}{\partial \theta}\right] \;+\; \int f_\theta(x)\, \frac{\partial p_\theta(x)}{\partial \theta}\, dx. \tag{2.6}
+$$
+
+First term: handled by Case 1. Second term: the Case 2 problem again — needs the §5 or §6 fix.
+
+#### 4.4 Toy check for Case 2
+
+A one-parameter Bernoulli on $\mathcal{X} = \{0, 1\}$: $p_\theta(0) = 1 - \theta$, $p_\theta(1) = \theta$, $\theta \in (0, 1)$. With the $\theta$-free $f(x) = x^2$,
+$$
+J(\theta) \;=\; 0^2 \cdot (1 - \theta) + 1^2 \cdot \theta \;=\; \theta,
+$$
+so $\frac{dJ}{d\theta} = 1$.
+
+The naive swap would say $\mathbb{E}_{X \sim p_\theta}[\partial_\theta f(X)] = 0$ since $f$ has no $\theta$. Off by $1$ — the full value of the gradient. The naive swap captured *none* of the derivative, because all the $\theta$-dependence was in the distribution.
+
+This Bernoulli is the one-step prototype of what happens in RL: a parameterised distribution over actions, a $\theta$-free reward, and a gradient of expected reward wrt policy parameters is a pure Case 2.
+
+### 5 The log-derivative identity: the first fix for Case 2
+
+The log-derivative identity is the piece of algebra that turns (2.5) back into an expectation under $p_\theta$. It's a one-step consequence of (L5).
+
+**Claim (2.7).**
+$$
+\frac{\partial p_\theta(x)}{\partial \theta} \;=\; p_\theta(x) \cdot \frac{\partial \log p_\theta(x)}{\partial \theta}. \tag{2.7}
+$$
+
+**Proof.**
+
+Step 1 — apply (L5) to $\log p_\theta(x)$ with $p_\theta(x)$ as the inner positive function and $\theta$ as the variable. (We can take $p_\theta(x) > 0$ where it matters; if $p_\theta(x) = 0$ then $f(x) p_\theta(x)$ in (2.5) is already zero.)
+$$
+\frac{\partial \log p_\theta(x)}{\partial \theta} \;=\; \frac{\partial p_\theta(x) / \partial \theta}{p_\theta(x)}. \tag{$\dagger$}
+$$
+
+Step 2 — multiply both sides of ($\dagger$) by $p_\theta(x)$:
+$$
+p_\theta(x) \cdot \frac{\partial \log p_\theta(x)}{\partial \theta} \;=\; \frac{\partial p_\theta(x)}{\partial \theta}.
+$$
+That's (2.7) with sides swapped. $\blacksquare$
+
+The whole "log-derivative trick" in RL and generative modelling is this one application of chain-rule-plus-derivative-of-log.
+
+**From (2.5) to the REINFORCE-style expression (2.8).** Substitute (2.7) into (2.5):
+
+Step 1 — recall (2.5):
+$$
+\frac{dJ(\theta)}{d\theta} \;=\; \int f(x)\, \frac{\partial p_\theta(x)}{\partial \theta}\, dx.
+$$
+
+Step 2 — replace $\partial_\theta p_\theta(x)$ with $p_\theta(x)\, \partial_\theta \log p_\theta(x)$:
+$$
+\frac{dJ(\theta)}{d\theta} \;=\; \int f(x)\, p_\theta(x)\, \frac{\partial \log p_\theta(x)}{\partial \theta}\, dx.
+$$
+
+Step 3 — regroup so $p_\theta(x)$ is the weight and the rest is the thing being averaged:
+$$
+\;=\; \int \Big[\, f(x)\, \frac{\partial \log p_\theta(x)}{\partial \theta} \,\Big]\, p_\theta(x)\, dx \;=\; \mathbb{E}_{X \sim p_\theta}\!\left[\, f(X)\, \frac{\partial \log p_\theta(X)}{\partial \theta} \,\right]. \tag{2.8}
+$$
+
+The gradient is back to being an expectation under the *same* $p_\theta$ as $J$. The price: a new factor $\partial_\theta \log p_\theta(X)$, called the **score function** and written $s_\theta(x) = \partial_\theta \log p_\theta(x)$.
+
+Operationally, the move is: (2.5) has the "wrong" weight $\partial_\theta p_\theta$. We divided and multiplied by $p_\theta$ (legal because $p_\theta > 0$ where the integrand is nonzero), which restored the weight to $p_\theta$ and left behind the ratio $\partial_\theta p_\theta / p_\theta = \partial_\theta \log p_\theta$ as a new factor. (L5) is just the fact that this ratio has a name.
+
+#### 5.1 Two consequences of the score function
+
+**Consequence 1: the score has mean zero.** For every $\theta$,
+$$
+\mathbb{E}_{X \sim p_\theta}[s_\theta(X)] \;=\; 0. \tag{2.8a}
+$$
+
+**Proof.**
+
+Step 1 — by definition:
+$$
+\mathbb{E}_{X \sim p_\theta}[s_\theta(X)] \;=\; \int p_\theta(x)\, \frac{\partial \log p_\theta(x)}{\partial \theta}\, dx.
+$$
+
+Step 2 — apply (2.7) in reverse:
+$$
+\;=\; \int \frac{\partial p_\theta(x)}{\partial \theta}\, dx.
+$$
+
+Step 3 — Leibniz (L7) in reverse pulls the derivative out of the integral:
+$$
+\;=\; \frac{d}{d\theta} \int p_\theta(x)\, dx.
+$$
+
+Step 4 — $p_\theta$ is a density, so the integral is $1$ for every $\theta$. Derivative of a constant is zero:
+$$
+\;=\; \frac{d}{d\theta}\, 1 \;=\; 0. \quad\blacksquare
+$$
+
+Payoff: any $x$-independent (or expectation-zero) additive term can be subtracted from the integrand in (2.8) without changing the gradient. This is the baseline identity used in actor-critic.
+
+**Consequence 2: the estimator is unbiased.** (2.8) is an expectation under $p_\theta$, so one sample $X \sim p_\theta$ makes $f(X)\, s_\theta(X)$ an unbiased estimate of $dJ/d\theta$. That is the full computational content of REINFORCE.
+
+#### 5.2 Toy check
+
+Continue the Bernoulli from §4.4: $p_\theta(0) = 1 - \theta$, $p_\theta(1) = \theta$, $f(x) = x^2$.
+
+Score, by (L5) with inner function $h(\theta)$:
+
+- At $x = 0$: $h(\theta) = 1 - \theta$, $h'(\theta) = -1$, so $s_\theta(0) = -1/(1-\theta)$.
+- At $x = 1$: $h(\theta) = \theta$, $h'(\theta) = 1$, so $s_\theta(1) = 1/\theta$.
+
+Plug into (2.8):
+$$
+\mathbb{E}_{X \sim p_\theta}[f(X)\, s_\theta(X)] \;=\; 0 \cdot \left(-\tfrac{1}{1-\theta}\right)(1-\theta) \;+\; 1 \cdot \tfrac{1}{\theta} \cdot \theta \;=\; 0 + 1 \;=\; 1.
+$$
+Matches $dJ/d\theta = 1$ from §4.4. The identity recovered what the naive swap missed.
+
+Side check on the zero-mean score:
+$$
+\mathbb{E}[s_\theta(X)] \;=\; \left(-\tfrac{1}{1-\theta}\right)(1-\theta) + \left(\tfrac{1}{\theta}\right)(\theta) \;=\; -1 + 1 \;=\; 0. \quad\checkmark
+$$
+
+### 6 Reparameterization: the second fix for Case 2
+
+An alternative to the log-derivative trick, available when the family $\{p_\theta\}$ can be written as a pushforward of a $\theta$-free base. Suppose there's a $\theta$-free $Z \sim p_Z$ and a deterministic $g_\theta$ such that
+$$
+X \;\overset{d}{=}\; g_\theta(Z) \quad \text{when} \quad X \sim p_\theta,
+$$
+where "$\overset{d}{=}$" means "has the same distribution as." The idea: instead of "$X$ is a random draw whose distribution depends on $\theta$," say "$X$ is a *deterministic* function $g_\theta$ of a random $Z$ whose distribution does *not* depend on $\theta$." Randomness pushed into $Z$; $\theta$-dependence into the deterministic map.
+
+**Claim (2.9).** Under this setup,
+$$
+J(\theta) \;=\; \mathbb{E}_{X \sim p_\theta}[f(X)] \;=\; \mathbb{E}_{Z \sim p_Z}[f(g_\theta(Z))]. \tag{2.9}
+$$
+
+**Proof.** Apply LOTUS to the composed function $z \mapsto f(g_\theta(z))$ of $Z$:
+$$
+\mathbb{E}_{Z \sim p_Z}[f(g_\theta(Z))] \;=\; \int f(g_\theta(z))\, p_Z(z)\, dz.
+$$
+Apply LOTUS to $X$ and $f$:
+$$
+\mathbb{E}_{X \sim p_\theta}[f(X)] \;=\; \int f(x)\, p_\theta(x)\, dx.
+$$
+Both integrals compute the same quantity — $\mathbb{E}[f(X)]$ for the single $X$, viewed as a draw from $p_\theta$ or as the pushforward of $Z$ through $g_\theta$. If $g_\theta$ is smooth and invertible, change of variables $x = g_\theta(z)$ with Jacobian turns one into the other explicitly; in general they're equal because they're LOTUS evaluations of the same expectation. $\blacksquare$
+
+The payoff: the right-hand side of (2.9) is a **Case 1** expectation — $p_Z$ doesn't depend on $\theta$, only $f \circ g_\theta$ does. So we can use §4.1's rule freely.
+
+**Claim (2.10).** Under the same setup,
+$$
+\frac{d J(\theta)}{d\theta} \;=\; \mathbb{E}_{Z \sim p_Z}\!\left[\, \frac{\partial f(g_\theta(Z))}{\partial \theta} \,\right]. \tag{2.10}
+$$
+
+**Proof.**
+
+Step 1 — write (2.9) as an integral:
+$$
+J(\theta) \;=\; \int f(g_\theta(z))\, p_Z(z)\, dz.
+$$
+
+Step 2 — only $f(g_\theta(z))$ depends on $\theta$. Apply (2.4):
+$$
+\frac{dJ(\theta)}{d\theta} \;=\; \mathbb{E}_{Z \sim p_Z}\!\left[\, \frac{\partial f(g_\theta(Z))}{\partial \theta} \,\right].
+$$
+
+Step 3 — if you want to see the inner derivative, apply chain rule (L2):
+$$
+\frac{\partial f(g_\theta(z))}{\partial \theta} \;=\; f'(g_\theta(z)) \cdot \frac{\partial g_\theta(z)}{\partial \theta}.
+$$
+
+Step 4 — substitute:
+$$
+\frac{dJ(\theta)}{d\theta} \;=\; \mathbb{E}_{Z \sim p_Z}\!\left[\, f'(g_\theta(Z)) \cdot \frac{\partial g_\theta(Z)}{\partial \theta} \,\right]. \quad\blacksquare
+$$
+
+Structural difference from (2.8): there the extra factor was $\partial_\theta \log p_\theta$ (a property of the distribution); here it's $\partial_\theta g_\theta$ (a property of the deterministic map). Randomness is "frozen" in $Z$ while we differentiate through the deterministic path. That's why this estimator tends to have lower variance than (2.8).
+
+#### 6.1 When reparam applies
+
+Any continuous family that's a smooth transform of a fixed base:
+
+- **Gaussian:** $X \sim \mathcal{N}(\mu, \sigma^2) \iff X = \mu + \sigma Z$, $Z \sim \mathcal{N}(0, 1)$. Gradients wrt $\mu, \sigma$ are trivial: $\partial_\mu g_\mu(z) = 1$, $\partial_\sigma g_\sigma(z) = z$.
+- **Uniform:** $X \sim \mathrm{U}(a, b) \iff X = a + (b - a) Z$, $Z \sim \mathrm{U}(0, 1)$.
+- Any location-scale family.
+
+When it fails:
+
+- **Discrete distributions.** No smooth $g_\theta$ pushes a continuous $Z$ to a discrete $X$ in a differentiable way. Approximations (Gumbel-Softmax, straight-through) exist but are not exact. For discrete RL (categorical actions, like our toy), log-derivative is the only clean move — that's why REINFORCE, not reparam, is the base policy gradient.
+- **Implicit distributions** with no known transform (e.g. a GAN generator's implicit distribution over outputs).
+
+#### 6.2 Why having two options matters
+
+When both apply, the two estimators are unbiased for the same gradient but with different variances. Reparam usually wins: the randomness is pushed into $Z$, which is "farther" from the gradient, so chain rule flows through a deterministic $g_\theta$ rather than through a stochastic sampling step. This is why VAEs use reparameterization for continuous latent gradients.
+
+Our toy is discrete, so reparam doesn't apply and we rely on log-derivative.
+
+### 7 $\mathbb{E}$ with $\log$: Jensen's inequality
+
+The log is not linear, so we can't move it past an expectation in general:
+$$
+\log \mathbb{E}[X] \;\neq\; \mathbb{E}[\log X].
+$$
+But we can **bound**. $\log$ is concave, and Jensen's inequality gives:
+
+**Theorem 2 (Jensen's inequality).** If $\phi: \mathbb{R} \to \mathbb{R}$ is **concave** and $X$ has finite expectation with support in the domain of $\phi$, then
+$$
+\phi(\mathbb{E}[X]) \;\geq\; \mathbb{E}[\phi(X)]. \tag{2.11}
+$$
+Equality iff $X$ is constant or $\phi$ is affine on $X$'s support. For **convex** $\phi$, flip: $\phi(\mathbb{E}[X]) \leq \mathbb{E}[\phi(X)]$.
+
+For $\phi = \log$ (concave on $(0, \infty)$):
+$$
+\log \mathbb{E}[X] \;\geq\; \mathbb{E}[\log X]. \tag{2.12}
+$$
+
+For $\phi(x) = x^2$ (convex): $(\mathbb{E}[X])^2 \leq \mathbb{E}[X^2]$ — the statement that variance is non-negative.
+
+#### 7.1 Intuition and proof
+
+Geometric picture: a concave function curves downward, so its graph lies *below* any tangent line. Formally, at any interior point $\mu$,
+$$
+\phi(x) \;\leq\; \phi(\mu) + \phi'(\mu)(x - \mu) \quad \text{for every } x. \tag{$\ddagger$}
+$$
+(If $\phi$ isn't differentiable at $\mu$, replace $\phi'(\mu)$ by a subgradient; same argument.) The RHS is the tangent line at $x = \mu$; the inequality says "concave graph lies below its tangent." Jensen is just ($\ddagger$) averaged under the distribution of $X$ with $\mu = \mathbb{E}[X]$.
+
+**Proof (concave case).** Set $\mu = \mathbb{E}[X]$. Apply ($\ddagger$) at this $\mu$ for every $x$ in the support of $X$:
+$$
+\phi(x) \;\leq\; \phi(\mu) + \phi'(\mu)(x - \mu).
+$$
+Take expectations of both sides. Expectation preserves pointwise inequalities (monotonicity), so
+$$
+\mathbb{E}[\phi(X)] \;\leq\; \mathbb{E}\!\big[\phi(\mu) + \phi'(\mu)(X - \mu)\big].
+$$
+By linearity (2.1), and using that $\phi(\mu), \phi'(\mu)$ are $X$-constants,
+$$
+\mathbb{E}\!\big[\phi(\mu) + \phi'(\mu)(X - \mu)\big] \;=\; \phi(\mu) + \phi'(\mu)\, \mathbb{E}[X - \mu] \;=\; \phi(\mu) + 0 \;=\; \phi(\mu),
+$$
+since $\mathbb{E}[X - \mu] = \mu - \mu = 0$. Assembling: $\mathbb{E}[\phi(X)] \leq \phi(\mu) = \phi(\mathbb{E}[X])$. $\blacksquare$
+
+**Convex case** follows by applying the concave case to $-\phi$ and flipping signs.
+
+**Equality** in ($\ddagger$) at $x$ requires $\phi$ to coincide with its tangent at $x$. For strictly concave $\phi$ (like $\log$), that happens only at $x = \mu$, so Jensen holds with equality only when $X = \mu$ a.s. — i.e. when $X$ is constant. For affine $\phi$, Jensen is an equality for any $X$ (consistent with affine functions commuting with expectations).
+
+#### 7.2 Where this bound becomes an algorithm
+
+Jensen's inequality is the structural reason the **Evidence Lower Bound (ELBO)** works in variational inference. Start from the log-likelihood rewritten as an expectation under $q_\phi$ by multiplying and dividing by $q_\phi$:
+$$
+\log p_\theta(x) \;=\; \log\, \mathbb{E}_{Z \sim q_\phi}\!\left[\frac{p_\theta(x, Z)}{q_\phi(Z)}\right].
+$$
+Apply Jensen's (concave case for $\log$):
+$$
+\log p_\theta(x) \;\geq\; \mathbb{E}_{Z \sim q_\phi}\!\left[\log \frac{p_\theta(x, Z)}{q_\phi(Z)}\right].
+$$
+RHS is the ELBO. Maximising it stands in for maximising the intractable LHS; the gap is the KL divergence $\mathrm{KL}(q_\phi \,\|\, p_\theta(\cdot \mid x))$. In RL the same move underlies maximum-entropy methods (soft actor-critic): bound $\log$ of a partition function by an expectation and optimise the bound.
+
+#### 7.3 Toy check
+
+Avoid $\log 0$ by using a cleaner RV. Let $Y \in \{1, 4\}$ with $P(Y = 1) = P(Y = 4) = 1/2$.
+
+Both sides of (2.12):
+
+- $\mathbb{E}[Y] = \tfrac{5}{2}$, so $\log \mathbb{E}[Y] = \log(5/2)$.
+- $\mathbb{E}[\log Y] = \tfrac{1}{2}\log 1 + \tfrac{1}{2}\log 4 = 0 + \log 2 = \log 2$ (using L8).
+
+Jensen claims $\log(5/2) \geq \log 2$, i.e. $5/2 \geq 2$. ✓ Strict inequality (gap $= \log(5/4) > 0$) because $Y$ isn't constant and $\log$ is strictly concave.
+
+### 8 Summary table
+
+| Operator interaction | Legal? | Replacement if not | Proof idea |
+|---|---|---|---|
+| $\mathbb{E}[aX + bY] = a \mathbb{E}[X] + b \mathbb{E}[Y]$ | always (finite means) | — | (L6) applied to the integral form of $\mathbb{E}$ |
+| $\mathbb{E}_X[\mathbb{E}_Y[h]] = \mathbb{E}_Y[\mathbb{E}_X[h]]$ (Fubini) | under $\mathbb{E}[|h|] < \infty$ | — | reorder an absolutely convergent double sum |
+| $\partial_\theta \mathbb{E}_{X \sim p}[f_\theta] = \mathbb{E}[\partial_\theta f_\theta]$ (Case 1) | under usual regularity | — | (L7) + (L1) |
+| $\partial_\theta \mathbb{E}_{X \sim p_\theta}[f] = \mathbb{E}_{p_\theta}[\partial_\theta f]$ (Case 2) | **no** | log-derivative (2.8) via (L5), or reparam (2.10) via LOTUS + (L2) | — |
+| $\log \mathbb{E}[X] = \mathbb{E}[\log X]$ | **no** | one-sided bound: Jensen (2.12) | tangent line of concave $\phi$ |
+
+The policy gradient (REINFORCE) is a direct application of the Case 2 log-derivative row of this table, and its baseline identity is a direct application of the zero-mean score fact from §5.1. The ELBO/entropy-regularised objectives you meet in the wider literature are direct applications of the Jensen row. Essentially every sophisticated-looking manipulation of an expectation in ML and RL is one of these five rules.
