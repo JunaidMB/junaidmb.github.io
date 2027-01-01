@@ -1,0 +1,140 @@
+---
+title: "DiT Training"
+author: "Junaid Butt"
+date: "2027-01-01"
+image: "./images/dit_training_objective.png"
+---
+
+Last time we looked at the Diffusion Transformer (DiT) from the perspective of linear algebra. The idea was to see it as a sequence of mostly deterministic matrix multiplications. But I left out what the training objective and loss for this kind of model. How do these things compute loss and what happens at every training step? Today I want to focus on making the core ideas clear. There are a lot of mathematical details that I'll be passing over to make the idea clear. Maybe in future we can derive everything as a big appendix post. 
+
+As a reminder so you can follow up, DiT was introduced by **Peebles & Xie (2022)** as a transformer-based denoiser for diffusion models. The training recipe combines the closed-form forward process of **Ho, Jain & Abbeel (2020)** (DDPM) with the hybrid loss and learned variance head of **Nichol & Dhariwal (2021)** (Improved DDPM). 
+
+The key thing to keep in mind is that when training DiT, we don't have labeled supervised targets in the dataset from which we compute a loss. The targets have to be generated/computed in each training loop. We mix a real image with noise (at a given step), and the model must learn to undo the mixing via predicting the noise added to the image.
+
+Recall that DiT has two output heads, a mean head and a variance head, so its signature is
+  $$\text{DiT: } (x_t, t, y) \to (\epsilon_\theta, v)$$
+
+where $\epsilon_\theta$ is the noise prediction (from which we derive the mean of a reverse step) and $v$ is a per-entry interpolation fraction (from which we derive the variance). The class label $y$ is an *input* (conditioning), not an output.
+
+In one training step we have:
+  1) A real sampled datapoint $x_0 \in \mathbb{R}^{C \times I \times I}$
+  2) A class label for the datapoint $y \in \{1, \dots, K\}$ ($K = 1000$ for ImageNet)
+  3) A sampled timestep from the uniform distribution, $t \in \{1, \dots, 1000\}$
+  4) An i.i.d. sampled multivariate Gaussian, $\epsilon \in \mathbb{R}^{C \times I \times I}$
+  5) A noised or corrupted datapoint
+
+$$x_t = \sqrt{\bar{\alpha}_t}\, x_0 + \sqrt{1-\bar{\alpha}_t}\, \epsilon$$
+
+where $\bar{\alpha}_t = \prod_{s=1}^{t} \alpha_s$ with $\alpha_s = 1 - \beta_s$ and $\{\beta_s\}$ is a designer-chosen variance schedule. In other words, these are akin to hyperparameters. 
+
+This one-shot expression of $x_t$ in terms of $x_0$ and a single Gaussian draw is the closed-form marginal of the forward chain (Ho et al., 2020).
+
+Since $\epsilon$ is an input to $x_t$, it is also one of the targets the model will predict. This is part of the self-supervised nature of DiT: the training loop knows exactly what noise it mixed in (it just drew it), so the target for the mean head is free.
+
+Recall that DiT operates in the diffusion paradigm. A **forward process** corrupts a datapoint $x_0$ in $T$ Gaussian steps (fixed, hand-designed) until it looks like pure noise. A **reverse process** $p_\theta(x_{t-1} | x_t)$, parameterised by the model, walks backwards from noise back to data.
+
+Both processes are chains of single-step Gaussians:
+  1) Forward (single step): $q(x_t | x_{t-1}) = \mathcal{N}(x_t;\ \sqrt{\alpha_t}\, x_{t-1},\ \beta_t I)$
+  2) Reverse (single step): $p_\theta(x_{t-1} | x_t) = \mathcal{N}(x_{t-1};\ \mu_\theta,\ \Sigma_\theta)$
+
+The forward chain has a useful closed-form marginal $q(x_t | x_0)$, which is exactly the one-shot formula above that lets us jump straight to any $t$ without simulating every intermediate step.
+
+For training, we need something to compare $p_\theta(x_{t-1} | x_t)$ against. That something is $q(x_{t-1} | x_t, x_0)$, the **true posterior** over the previous latent given the noised $x_t$ and clean $x_0$, both of which the training loop knows. Our goal is to make the model's reverse step as close to this posterior as possible.
+
+Stating, without proof, the posterior's closed form for any training pair $(x_0, x_t)$:
+
+$$q(x_{t-1} | x_t, x_0) = \mathcal{N}\big(x_{t-1};\ \tilde{\mu}_t(x_t, x_0),\ \tilde{\beta}_t I\big)$$
+
+where
+
+$$\tilde{\beta}_t = \frac{1 - \bar{\alpha}_{t-1}}{1 - \bar{\alpha}_t}\, \beta_t$$
+
+$$\tilde{\mu}_t(x_t, x_0) = \frac{\sqrt{\bar{\alpha}_{t-1}}\, \beta_t}{1 - \bar{\alpha}_t}\, x_0 + \frac{\sqrt{\alpha_t}(1 - \bar{\alpha}_{t-1})}{1 - \bar{\alpha}_t}\, x_t$$
+
+$q(x_{t-1} | x_t, x_0)$ is the "label distribution" that the model's reverse-step distribution $p_\theta(x_{t-1} | x_t)$ is regressed against. Both heads ($\epsilon_\theta$ and $v$) participate in forming $p_\theta$. But as we'll see in the loss section, only the variance head $v$ actually receives gradients from this branch.
+
+# DiT Loss
+
+The DiT model has 2 outputs, and its loss has 2 components. This is the **hybrid loss** of Nichol & Dhariwal (2021):
+  $$L = L_{simple} + L_{vlb}$$
+
+where the simple term is $$L_{simple} = \text{MSE}(\epsilon,\ \epsilon_\theta)$$
+
+We'll unpack $L_{vlb}$ (the **variational lower bound** term) later. 
+
+$L_{simple}$ is the MSE between the noise sampled (multivariate Gaussian) and the noise predicted. The MSE is an elementwise squared difference divided by number of elements.
+
+$L_{vlb}$ is the KL divergence between the posterior $q(x_{t-1} | x_t, x_0)$ and the model's reverse-step distribution $p_\theta(x_{t-1} | x_t) = \mathcal{N}(\mu_\theta, \Sigma_\theta)$.
+
+Looking at a diagram for training objective we can see how the different components hang together
+![](./images/dit_training_objective.png)
+
+Remarks:
+1. We train via 2 branches, one for the mean head and another for the variance head. The mean head can't be trained by $L_{vlb}$ alone (its gradient through the mean path is ill-conditioned at small $t$, per Nichol & Dhariwal), and the variance head can't be trained by $L_{simple}$ at all (MSE's formula contains no $\sigma$).
+2. $\epsilon$ appears twice, once as an input to $x_t$ and once as a target of $L_{simple}$.
+3. The red × marks where $L_{vlb}$ is cut off from $\epsilon_\theta$ via stop-gradient. The gradient through that edge is 0, which means that the loss path for $L_{vlb}$ will not backpropagate gradients to update $\epsilon_\theta$, despite $\epsilon_\theta$ being an input to producing the loss.
+4. The 2 loss terms have separated targets: $L_{simple}$'s target is the sampled noise, and $L_{vlb}$'s target is the posterior from $(x_0, x_t)$. They are derived at different points in the graph.
+
+## A closer look at the variance branch
+
+I want to bring attention to the variance branch because there's a lot of non-trivial maths going on behind what looks like a single-line KL term. The mean branch is easy to describe. Take the noise we drew, take the noise the model predicted, compute MSE, done. Getting from the raw output $v$ to something comparable against the posterior takes a few steps, and I think it's worth a window into what they are.
+
+**Step 1: $v$ is a per-entry interpolation fraction.**
+
+The network emits $v$, a tensor shaped like the latent ($C \times I \times I$). Each entry is a number. The entry value is a "where to sit" instruction on a log-variance scale between two fixed endpoints.
+
+The two endpoints come for free from the noise schedule:
+1) Lower bound: $\tilde{\beta}_t$, the posterior variance we derived earlier.
+2) Upper bound: $\beta_t$, the forward-step variance.
+
+Why interpolate between these two specifically? Under extreme assumptions about the data distribution (a single point, or a pure isotropic Gaussian) these bounds are individually the exact optimal variance for the reverse step. Real data sits between those extremes, so the true optimal variance sits somewhere in $[\tilde{\beta}_t,\ \beta_t]$, and the model has to learn where. We're not going to derive or look into why this follows. For the purposes of this post, we're going to treat it as given.
+
+**Step 2: LEARNED_RANGE. Turn $v$ into $\log \Sigma_\theta$.**
+
+The transformation is (Nichol & Dhariwal, 2021):
+
+$$\text{frac} = \frac{v + 1}{2}, \qquad \log \Sigma_\theta = \text{frac} \cdot \log \beta_t + (1 - \text{frac}) \cdot \log \tilde{\beta}_t$$
+
+applied elementwise. According to the authors, for $v \in [-1, 1]$, $\text{frac} \in [0, 1]$, and $\log \Sigma_\theta$ sweeps from $\log \tilde{\beta}_t$ to $\log \beta_t$. Working in log-space has two advantages: the output is automatically positive once we exponentiate, and the interpolation stays well-scaled across timesteps where the two bounds can be orders of magnitude apart.
+
+Exponentiate and we have $\Sigma_\theta$ per entry. Combined with $\mu_\theta$ (derived from the $\epsilon_\theta$ we computed from the mean branch), we now have the model's reverse-step distribution fully parameterised:
+
+$$p_\theta(x_{t-1} | x_t) = \mathcal{N}\big(x_{t-1};\ \mu_\theta,\ \Sigma_\theta\big)$$
+
+**Step 3: KL between two diagonal-covariance Gaussians.**
+
+Now we have two Gaussians to compare:
+1) Target: $q(x_{t-1} | x_t, x_0) = \mathcal{N}(\tilde{\mu}_t,\ \tilde{\beta}_t I)$, built from the training pair and the schedule.
+2) Model: $p_\theta(x_{t-1} | x_t) = \mathcal{N}(\mu_\theta,\ \Sigma_\theta)$, built from the two heads.
+
+Both have diagonal covariances, which is the key simplification (this is not obvious, it's a result of a derivation that is beyond the scope of the post). The $n$-dimensional KL (where $n = C \times I \times I$, the number of latent entries) decomposes into a sum of $n$ scalar KLs, one per latent entry. We never have to touch a full covariance matrix. For each entry $i$:
+
+$$\text{KL}_i = \log \frac{\sigma_{2,i}}{\sigma_{1,i}} + \frac{\sigma_{1,i}^2 + (\mu_{1,i} - \mu_{2,i})^2}{2 \sigma_{2,i}^2} - \frac{1}{2}$$
+
+with the target on side 1 ($\mu_1 = \tilde{\mu}_t$, $\sigma_1^2 = \tilde{\beta}_t$) and the model on side 2 ($\mu_2 = \mu_\theta$, $\sigma_2^2 = \Sigma_\theta$). The formula contains both $\mu$ and $\sigma$ on both sides, so it can give a gradient to both the mean and the variance of the model. MSE only has $\mu$.
+
+**Step 4: Average over entries, convert to bits.**
+
+$$L_{vlb} = \frac{1}{n \ln 2} \sum_{i=1}^{n} \text{KL}_i$$
+
+The $\ln 2$ is a nats-to-bits conversion (DDPM paper convention). One scalar out.
+
+The full chain for the variance branch is: raw $v$ out of the network, LEARNED_RANGE gives $\Sigma_\theta$, combine with $\mu_\theta$ to form the model Gaussian $p_\theta$, per-entry scalar KL against $q$, average, $L_{vlb}$. Every step after the network forward pass is a deterministic elementwise formula from schedule scalars.
+
+# Putting it all together
+
+So basically, our training loop works like this. At every step we grab a real datapoint $x_0$ and its class label $y$ from the dataset, sample a timestep $t$ uniformly, and draw noise $\epsilon$ from a standard (multivariate) Gaussian. The noised latent $x_t$ is a one-line elementwise combination of $x_0$ and $\epsilon$ scaled by the noise schedule. No model involvement so far. These are hyperparameters and designer-chosen schedule values we precomputed once at startup.
+
+We feed $(x_t, t, y)$ through the DiT. Two tensors come back out: $\epsilon_\theta$ (a noise prediction, same shape as the latent) and $v$ (a per-entry interpolation fraction, same shape). From these two outputs, plus the precomputed schedule scalars ($\bar\alpha_t$, $\beta_t$, $\tilde\beta_t$, $\text{coef1}_t$, $\text{coef2}_t$), we build two things:
+1) The mean of the model's reverse step $\mu_\theta$, a closed-form combination of $\epsilon_\theta$ and $x_t$.
+2) The variance of the model's reverse step $\Sigma_\theta$, via LEARNED_RANGE applied to $v$.
+
+Together they are the model's reverse-step Gaussian $p_\theta(x_{t-1} | x_t)$. Separately we build the target: the closed-form posterior $q(x_{t-1} | x_t, x_0)$ from $(x_0, x_t)$ and the same schedule scalars.
+
+Then we compute two losses:
+1) $L_{simple}$ = elementwise MSE between the noise we drew and the noise the model predicted.
+2) $L_{vlb}$ = per-entry scalar KL between $q$ and $p_\theta$, averaged over entries.
+
+Sum to get $L = L_{simple} + L_{vlb}$. Backprop this one scalar through the network. $L_{simple}$'s gradient flows back to update the mean head. $L_{vlb}$'s gradient flows back to update the variance head (a stop-gradient function blocks the path from $L_{vlb}$ to $\epsilon_\theta$, so these branches stay cleanly separated). Adam takes a small step on every parameter, and we grab the next $(x_0, y, t, \epsilon)$ and go again.
+
+That's the whole loop. The model gets a little better each step: the mean head gets more accurate at predicting noise, and the variance head gets better at calibrating its own uncertainty. After enough iterations, we can run the reverse process at inference. Start from pure Gaussian noise and iteratively sample from $p_\theta(x_{t-1} | x_t)$, and out comes a fresh image.
